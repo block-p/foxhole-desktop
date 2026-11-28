@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Foxhole VPN
+GenericName=VPN Client
+Comment=Connect to Mozilla VPN with Foxhole
+Exec=/usr/bin/foxhole-rs
+Icon=foxhole-rs
+Terminal=false
+Categories=Network;
+Keywords=VPN;Mozilla;Firefox;Privacy;
+StartupWMClass=foxhole-rs

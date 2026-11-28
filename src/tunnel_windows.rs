@@ -1,0 +1,478 @@
+use crate::network;
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    process::Command,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use tun2proxy::{ArgDns, Args, CancellationToken, ProxyParameters};
+
+const WINTUN_DLL: &[u8] = include_bytes!("../assets/wintun/wintun.dll");
+const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 1);
+const TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 2);
+const TUN_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
+
+pub struct Tunnel {
+    control: Option<TcpStream>,
+    name: String,
+}
+
+impl Tunnel {
+    pub fn start(
+        local: SocketAddr,
+        upstream: SocketAddr,
+        kill_switch: bool,
+        bypass: &[cidr::IpCidr],
+    ) -> Result<(Self, network::PublicIp), String> {
+        if kill_switch {
+            return Err("Kill Switch is currently supported on Linux only.".into());
+        }
+        if !upstream.is_ipv4() {
+            return Err("System tunnel needs an IPv4 Mozilla VPN server endpoint.".into());
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("Could not prepare the elevated tunnel: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("Could not prepare the elevated tunnel: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let token = format!("{:032x}", rand::random::<u128>());
+        launch_elevated_helper(port, &token)?;
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut control = loop {
+            if Instant::now() >= deadline {
+                return Err("Windows tunnel permission request timed out or was cancelled.".into());
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(60)))
+                        .map_err(|error| error.to_string())?;
+                    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+                    let mut supplied = String::new();
+                    if read_limited_line(&mut reader, &mut supplied).is_ok()
+                        && supplied.trim() == token
+                    {
+                        break stream;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => {
+                    return Err(format!("Could not start Windows tunnel helper: {error}"));
+                }
+            }
+        };
+
+        let bypass = bypass.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let payload = serde_json::json!({
+            "local": local.to_string(),
+            "upstream": upstream.to_string(),
+            "bypass": bypass,
+        });
+        writeln!(control, "{payload}").map_err(|error| error.to_string())?;
+        control.flush().map_err(|error| error.to_string())?;
+
+        let mut reader = BufReader::new(control.try_clone().map_err(|e| e.to_string())?);
+        let mut response = String::new();
+        read_limited_line(&mut reader, &mut response).map_err(|_| {
+            "Windows system tunnel did not respond. Check the administrator prompt.".to_owned()
+        })?;
+        let response = response.trim();
+        let name = response
+            .strip_prefix("READY ")
+            .ok_or_else(|| {
+                response
+                    .strip_prefix("ERROR ")
+                    .unwrap_or("Windows system tunnel failed.")
+                    .to_owned()
+            })?
+            .to_owned();
+        control
+            .set_read_timeout(None)
+            .and_then(|_| control.set_nonblocking(true))
+            .map_err(|error| error.to_string())?;
+
+        let tunnel = Self {
+            control: Some(control),
+            name,
+        };
+        let ip = match verify_public_ip(&tunnel.name) {
+            Ok(ip) => ip,
+            Err(error) => {
+                drop(tunnel);
+                return Err(error);
+            }
+        };
+        Ok((tunnel, ip))
+    }
+
+    pub fn interface_name(&self) -> String {
+        self.name.clone()
+    }
+
+    pub fn wait_for_cleanup(mut self) -> Result<(), String> {
+        let Some(control) = self.control.take() else {
+            return Ok(());
+        };
+        control
+            .set_nonblocking(false)
+            .and_then(|_| control.set_read_timeout(Some(Duration::from_secs(30))))
+            .map_err(|error| error.to_string())?;
+        control
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|error| error.to_string())?;
+        let mut reader = BufReader::new(control);
+        let mut response = String::new();
+        read_limited_line(&mut reader, &mut response)
+            .map_err(|_| "Windows tunnel helper did not confirm route cleanup.".to_owned())?;
+        if response.trim() == "STOPPED" {
+            Ok(())
+        } else {
+            Err(response
+                .strip_prefix("ERROR ")
+                .unwrap_or("Windows tunnel cleanup failed.")
+                .trim()
+                .to_owned())
+        }
+    }
+
+    pub fn exited(&mut self) -> bool {
+        let Some(control) = self.control.as_mut() else {
+            return true;
+        };
+        let mut byte = [0_u8; 1];
+        match control.peek(&mut byte) {
+            Ok(0) | Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+            Err(_) => true,
+        }
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some(control) = self.control.take() {
+            let _ = control.shutdown(std::net::Shutdown::Write);
+            thread::spawn(move || {
+                let _ = control.set_nonblocking(false);
+                let _ = control.set_read_timeout(Some(Duration::from_secs(30)));
+                let mut response = String::new();
+                let _ = read_limited_line(&mut BufReader::new(control), &mut response);
+            });
+        }
+    }
+}
+
+pub fn verify_public_ip(_interface: &str) -> Result<network::PublicIp, String> {
+    network::public_ip(None)
+}
+
+fn launch_elevated_helper(port: u16, token: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
+
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params: Vec<u16> = format!("--tun-helper-ipc {port} {token}\0")
+        .encode_utf16()
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(
+            "Windows administrator permission was declined or the helper could not start.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn helper(args: Vec<String>) -> Result<(), String> {
+    if args.len() != 2 {
+        return Err("Invalid Windows tunnel helper arguments.".into());
+    }
+    let port = args[0]
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or("Invalid tunnel control port.")?;
+    let token = args[1].clone();
+    if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid tunnel control token.".into());
+    }
+
+    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut control = loop {
+        match TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)) {
+            Ok(stream) => break stream,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(150)),
+            Err(_) => return Err("Foxhole closed before the tunnel helper connected.".into()),
+        }
+    };
+    control
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|error| error.to_string())?;
+    writeln!(control, "{token}").map_err(|error| error.to_string())?;
+    control.flush().map_err(|error| error.to_string())?;
+
+    let mut reader = BufReader::new(control.try_clone().map_err(|error| error.to_string())?);
+    let mut payload = String::new();
+    read_limited_line(&mut reader, &mut payload)
+        .map_err(|_| "Tunnel request was not received.".to_owned())?;
+    let request: serde_json::Value =
+        serde_json::from_str(&payload).map_err(|_| "Tunnel request was invalid.".to_owned())?;
+    let local: SocketAddr = request["local"]
+        .as_str()
+        .ok_or("Tunnel proxy address was missing.")?
+        .parse()
+        .map_err(|_| "Tunnel proxy address was invalid.")?;
+    let upstream: SocketAddr = request["upstream"]
+        .as_str()
+        .ok_or("VPN server address was missing.")?
+        .parse()
+        .map_err(|_| "VPN server address was invalid.")?;
+    let mut bypass = Vec::new();
+    if let Some(items) = request["bypass"].as_array() {
+        for item in items {
+            let value = item.as_str().ok_or("Tunnel bypass rule was invalid.")?;
+            bypass.push(
+                crate::routing::parse_bypass(value)
+                    .map_err(|_| "Tunnel bypass rule was invalid.")?,
+            );
+        }
+    }
+    if local.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+        || local.port() == 0
+        || !upstream.is_ipv4()
+        || upstream.port() == 0
+        || upstream.ip().is_loopback()
+        || upstream.ip().is_unspecified()
+    {
+        return Err("Tunnel endpoints were not valid.".into());
+    }
+    if !bypass
+        .iter()
+        .any(|network| network.contains(&upstream.ip()))
+    {
+        bypass.push(
+            upstream
+                .ip()
+                .to_string()
+                .parse()
+                .map_err(|_| "VPN server route was invalid.")?,
+        );
+    }
+
+    let result = run_helper(&mut control, local, bypass);
+    if let Err(error) = &result {
+        let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
+        let _ = control.flush();
+    }
+    result
+}
+
+fn run_helper(
+    control: &mut TcpStream,
+    local: SocketAddr,
+    bypass: Vec<cidr::IpCidr>,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        use tproxy_config::TproxyArgs;
+        let gateway: IpAddr = TUN_GATEWAY.into();
+        let address: IpAddr = TUN_ADDRESS.into();
+        let netmask: IpAddr = TUN_NETMASK.into();
+        let dll_path = extract_wintun()?;
+        let name = "Foxhole";
+        let mut config = tun::Configuration::default();
+        config
+            .tun_name(name)
+            .address(address)
+            .destination(gateway)
+            .netmask(netmask)
+            .mtu(1500)
+            .up()
+            .platform_config(|platform| {
+                platform.device_guid(0x5748_4f4c_4546_4f58_0000_0000_0000_0001);
+                platform.wintun_file(dll_path.clone());
+            });
+        let device = tun::create_as_async(&config)
+            .map_err(|error| format!("Could not create the Wintun adapter: {error}"))?;
+        let tun_name = tun::AbstractDevice::tun_name(&*device)
+            .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
+        let routes = TproxyArgs::new()
+            .tun_name(&tun_name)
+            .tun_ip(address)
+            .tun_netmask(netmask)
+            .tun_gateway(gateway)
+            .tun_dns(gateway)
+            .proxy_addr(local)
+            .bypass_ips(&bypass)
+            .ipv6_default_route(true);
+        let proxy = ProxyParameters::try_from(format!("socks5://{local}").as_str())
+            .map_err(|error| format!("Could not configure the local proxy: {error}"))?;
+        let mut args = Args::default();
+        args.proxy = proxy;
+        args.tun = Some(tun_name.clone());
+        args.ipv6_enabled = true;
+        args.dns = ArgDns::Virtual;
+        args.dns_addr = gateway;
+        args.setup = false;
+        args.bypass.clear();
+
+        let state = tproxy_config::tproxy_setup(&routes)
+            .await
+            .map_err(|error| format!("Could not configure Windows routes and DNS: {error}"))?;
+        if let Err(error) = add_ipv6_default_route(&tun_name) {
+            let _ = tproxy_config::tproxy_remove(Some(state)).await;
+            return Err(error);
+        }
+
+        control
+            .set_read_timeout(None)
+            .map_err(|error| error.to_string())?;
+        writeln!(control, "READY {tun_name}").map_err(|error| error.to_string())?;
+        control.flush().map_err(|error| error.to_string())?;
+
+        let stop = CancellationToken::new();
+        let thread_stop = stop.clone();
+        let mut reader = control.try_clone().map_err(|error| error.to_string())?;
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut byte = [0_u8; 1];
+            let _ = reader.read(&mut byte);
+            thread_stop.cancel();
+            let _ = closed_tx.send(());
+        });
+        let mut proxy = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone()));
+        let result = tokio::select! {
+            result = &mut proxy => result.map_err(|error| error.to_string())?.map_err(|error| error.to_string()),
+            _ = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); }) => {
+                stop.cancel();
+                proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+            }
+        };
+        let ipv6_cleanup = remove_ipv6_default_route(&tun_name);
+        let route_cleanup = tproxy_config::tproxy_remove(Some(state)).await.map_err(|error| error.to_string());
+        let _ = std::fs::remove_file(&dll_path);
+        result?;
+        ipv6_cleanup?;
+        route_cleanup?;
+        let _ = writeln!(control, "STOPPED");
+        let _ = control.flush();
+        Ok(())
+    })
+}
+
+fn add_ipv6_default_route(adapter: &str) -> Result<(), String> {
+    let alias = powershell_quote(adapter);
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $a=Get-NetAdapter -Name '{alias}' -ErrorAction Stop | Select-Object -First 1; Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -InterfaceMetric 1 -ErrorAction Stop; New-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $a.ifIndex -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null; $r=Get-NetRoute -DestinationPrefix '::/0' -AddressFamily IPv6 | Sort-Object {{ $_.RouteMetric + $_.InterfaceMetric }} | Select-Object -First 1; if ($r.InterfaceIndex -ne $a.ifIndex) {{ throw 'IPv6 default route did not select the tunnel adapter.' }}"
+    );
+    run_powershell(&script)
+        .map(|_| ())
+        .map_err(|error| format!("Could not route IPv6 through Wintun: {error}"))
+}
+
+fn remove_ipv6_default_route(adapter: &str) -> Result<(), String> {
+    let alias = powershell_quote(adapter);
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $a=Get-NetAdapter -Name '{alias}' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($a) {{ Remove-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $a.ifIndex -NextHop '::' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue }}"
+    );
+    run_powershell(&script)
+        .map(|_| ())
+        .map_err(|error| format!("Could not restore the IPv6 route: {error}"))
+}
+
+fn run_powershell(script: &str) -> Result<String, String> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .output()
+        .map_err(|error| format!("Could not run Windows network configuration: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(if message.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        } else {
+            message
+        })
+    }
+}
+
+fn powershell_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn extract_wintun() -> Result<std::path::PathBuf, String> {
+    use std::io::ErrorKind;
+    let mut dir = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    dir.push("Foxhole");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Could not prepare Wintun: {error}"))?;
+    let path = dir.join("wintun-0.14.1.dll");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => file
+            .write_all(WINTUN_DLL)
+            .map_err(|error| format!("Could not unpack Wintun: {error}"))?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let existing =
+                std::fs::read(&path).map_err(|error| format!("Could not read Wintun: {error}"))?;
+            if existing != WINTUN_DLL {
+                return Err(
+                    "The installed Wintun file does not match the bundled signed driver.".into(),
+                );
+            }
+        }
+        Err(error) => return Err(format!("Could not unpack Wintun: {error}")),
+    }
+    Ok(path)
+}
+
+fn read_limited_line(reader: &mut impl BufRead, output: &mut String) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    let read = reader.take(16_384).read_until(b'\n', &mut bytes)?;
+    if read == 0 || read > 16_384 || !bytes.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid tunnel control message",
+        ));
+    }
+    *output = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(())
+}

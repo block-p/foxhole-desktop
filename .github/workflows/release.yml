@@ -1,0 +1,125 @@
+name: Desktop release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: aarch64
+          - runner: windows-latest
+            platform: windows
+            arch: x86_64
+          - runner: macos-15
+            platform: macos
+            arch: aarch64
+          - runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      FOXHOLE_RELEASE_REPO: ${{ github.repository }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Match the package version to the release tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: Check runner architecture
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          case "$ARCH" in
+            x86_64) expected=x86_64 ;;
+            aarch64) expected=aarch64 ;;
+            *) echo "Unsupported release architecture: $ARCH" >&2; exit 1 ;;
+          esac
+          case "$host" in
+            "$expected"-*) ;;
+            *) echo "Runner target $host does not match requested $ARCH" >&2; exit 1 ;;
+          esac
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libvulkan-dev
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          asset="foxhole-$PLATFORM-$ARCH-v$version"
+          case "$PLATFORM" in
+            linux)
+              ./package-deb.sh
+              cp "dist/foxhole-rs_${version}_$(dpkg --print-architecture).deb" "release/$asset.deb"
+              ;;
+            macos)
+              cargo build --release --locked
+              mkdir -p "bundle/Foxhole.app/Contents/MacOS"
+              cp target/release/foxhole-rs "bundle/Foxhole.app/Contents/MacOS/foxhole-rs"
+              cat > "bundle/Foxhole.app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>foxhole-rs</string>
+            <key>CFBundleIdentifier</key><string>io.github.block-p.foxhole-rs</string>
+            <key>CFBundleName</key><string>Foxhole</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+          </dict>
+          </plist>
+          PLIST
+              codesign --force --sign - "bundle/Foxhole.app"
+              ditto -c -k --keepParent "bundle/Foxhole.app" "release/$asset.zip"
+              ;;
+            windows)
+              cargo build --release --locked
+              cp target/release/foxhole-rs.exe "release/$asset.exe"
+              cp assets/wintun/LICENSE.txt release/wintun-LICENSE.txt
+              ;;
+          esac
+          for file in release/*; do
+            if command -v sha256sum >/dev/null; then
+              (cd release && sha256sum "$(basename "$file")") > "$file.sha256"
+            else
+              (cd release && shasum -a 256 "$(basename "$file")") > "$file.sha256"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foxhole-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release/*
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
