@@ -30,7 +30,7 @@ jobs:
             arch: x86_64
     runs-on: ${{ matrix.runner }}
     env:
-      FOXHOLE_RELEASE_REPO: ${{ github.repository }}
+      FOXHOLE_RELEASE_REPO: block-p/foxhole-releases
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
     steps:

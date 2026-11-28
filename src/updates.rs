@@ -11,21 +11,60 @@ pub fn available() -> Option<(String, String)> {
     }) {
         return None;
     }
-    let endpoint = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let endpoint = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let response = crate::http::get(&endpoint, &[("User-Agent", "Foxhole-desktop")]).ok()?;
     if response.status != 200 {
         return None;
     }
     let release: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
-    select_release(
-        &release,
-        repo,
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
+    let platform = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let extension = match platform {
+        "linux" => "deb",
+        "windows" => "exe",
+        "macos" => "zip",
+        _ => return None,
+    };
+    let prefix = format!("foxhole-{platform}-{arch}-v");
+    let suffix = format!(".{extension}");
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+    release
+        .as_array()?
+        .iter()
+        .filter(|entry| {
+            entry["tag_name"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with("desktop-build-"))
+                && entry["draft"].as_bool() == Some(false)
+        })
+        .filter_map(|entry| {
+            let asset_version = entry["assets"]
+                .as_array()?
+                .iter()
+                .filter_map(|asset| {
+                    let name = asset["name"].as_str()?;
+                    let value = name.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+                    let version = Version::parse(value).ok()?;
+                    (version.pre.is_empty() && version > current).then_some(version)
+                })
+                .max()?;
+            let tag = entry["tag_name"].as_str()?;
+            if !tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return None;
+            }
+            Some((
+                asset_version,
+                format!("https://github.com/{repo}/releases/tag/{tag}"),
+            ))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0))
+        .map(|(version, url)| (version.to_string(), url))
 }
 
+#[cfg(test)]
 fn select_release(
     release: &serde_json::Value,
     repo: &str,
