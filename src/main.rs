@@ -2657,6 +2657,7 @@ fn main() {
                 cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitFoxhole, None)]);
                 cx.set_menus([gpui::Menu {
                     name: "Foxhole".into(),
+                    disabled: false,
                     items: vec![
                         gpui::MenuItem::action("Show Foxhole", ShowFoxhole),
                         gpui::MenuItem::action("Quit Foxhole", QuitFoxhole),
