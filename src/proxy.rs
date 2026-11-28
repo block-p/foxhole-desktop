@@ -245,6 +245,8 @@ async fn run(
 ) {
     let mut clients = JoinSet::new();
     let mut renewal = JoinSet::new();
+    let local_proxy = listener.local_addr().ok();
+    let mut last_renewal_error: Option<String> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
@@ -252,17 +254,33 @@ async fn run(
             _ = tick.tick() => {
                 let expires = upstream.pass.read().unwrap().expires;
                 if expires <= Instant::now() {
-                    *failure.write().unwrap() = Some("VPN permission expired. Reconnect to try again.".into());
+                    *failure.write().unwrap() = Some(match last_renewal_error.take() {
+                        Some(error) => format!("VPN permission expired; renewal failed: {error}"),
+                        None => "VPN permission expired. Reconnect to try again.".into(),
+                    });
                     break;
                 }
                 if expires.saturating_duration_since(Instant::now()) <= Duration::from_secs(90) && renewal.is_empty() {
                     let account = account.clone();
-                    renewal.spawn_blocking(move || auth::request_vpn_token(&account));
+                    renewal.spawn_blocking(move || {
+                        if let Some(proxy) = local_proxy {
+                            crate::http::with_renewal_proxy(proxy, || auth::request_vpn_token(&account))
+                                .or_else(|_| auth::request_vpn_token(&account))
+                        } else {
+                            auth::request_vpn_token(&account)
+                        }
+                    });
                 }
             }
             result = renewal.join_next(), if !renewal.is_empty() => {
-                if let Some(Ok(Ok(pass))) = result {
-                    *upstream.pass.write().unwrap() = pass;
+                match result {
+                    Some(Ok(Ok(pass))) => {
+                        *upstream.pass.write().unwrap() = pass;
+                        last_renewal_error = None;
+                    }
+                    Some(Ok(Err(error))) => last_renewal_error = Some(error),
+                    Some(Err(_)) => last_renewal_error = Some("Renewal process failed.".into()),
+                    None => {}
                 }
             }
             connection = listener.accept(), if clients.len() < 256 => {

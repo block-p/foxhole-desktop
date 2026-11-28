@@ -132,7 +132,7 @@ pub fn rank_endpoints(
             });
         }
         let mut results = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(result) = probes.join_next().await {
                 if let Ok(Some(result)) = result {
                     results.push(result);
@@ -159,7 +159,7 @@ async fn probe_endpoint(
         task::JoinSet,
         time::timeout,
     };
-    timeout(Duration::from_secs(4), async {
+    timeout(Duration::from_secs(9), async {
         let addresses = match pinned {
             Some(address) => vec![address],
             None => lookup_host((host.as_str(), port))

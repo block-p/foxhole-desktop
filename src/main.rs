@@ -572,10 +572,15 @@ impl FoxholeApp {
                             .iter()
                             .map(|entry| (entry.server.hostname.clone(), entry.server.port, None))
                             .collect();
-                        network::rank_endpoints(endpoints)
+                        let ranked = network::rank_endpoints(endpoints)
                             .into_iter()
                             .map(|(index, _)| index)
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        if ranked.is_empty() {
+                            (0..candidates.len()).collect()
+                        } else {
+                            ranked
+                        }
                     } else {
                         (0..candidates.len()).collect()
                     };
@@ -956,6 +961,12 @@ impl Render for FoxholeApp {
                                     .text_size(px(18.))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .child("foxhole"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                             ),
                     )
                     .child(

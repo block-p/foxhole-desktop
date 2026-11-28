@@ -1,5 +1,22 @@
 use std::net::SocketAddr;
 
+thread_local! {
+    static RENEWAL_PROXY: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn with_renewal_proxy<T>(proxy: SocketAddr, action: impl FnOnce() -> T) -> T {
+    RENEWAL_PROXY.with(|slot| {
+        struct Restore<'a>(&'a std::cell::Cell<Option<SocketAddr>>, Option<SocketAddr>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(slot, slot.replace(Some(proxy)));
+        action()
+    })
+}
+
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
@@ -14,11 +31,23 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Response, String> {
 }
 
 pub fn post_json(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
-    request("POST", url, headers, Some(body), None, None, 4_000_000)
+    request(
+        "POST",
+        url,
+        headers,
+        Some(body),
+        renewal_proxy(),
+        None,
+        4_000_000,
+    )
 }
 
 pub fn get_limited(url: &str, headers: &[(&str, &str)], limit: usize) -> Result<Response, String> {
-    request("GET", url, headers, None, None, None, limit)
+    request("GET", url, headers, None, renewal_proxy(), None, limit)
+}
+
+fn renewal_proxy() -> Option<SocketAddr> {
+    RENEWAL_PROXY.with(|slot| slot.get())
 }
 
 #[cfg(target_os = "linux")]
