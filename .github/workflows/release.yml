@@ -57,6 +57,10 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libvulkan-dev
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: choco install nsis --yes --no-progress
       - name: Build and package
         shell: bash
         run: |
