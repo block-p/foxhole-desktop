@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "foxhole-rs"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2051,6 +2051,7 @@ dependencies = [
  "tun",
  "tun2proxy",
  "url",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -6932,6 +6933,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

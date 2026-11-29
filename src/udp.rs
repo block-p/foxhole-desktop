@@ -64,9 +64,14 @@ pub async fn associate(
                 let payload = Bytes::copy_from_slice(&input[split..len]);
                 if let Some((sender, _)) = flows.get(&key) {
                     let sender: &mpsc::Sender<Bytes> = sender;
-                    let _ = sender.try_send(payload);
+                    if sender.try_send(payload).is_err() {
+                        upstream.traffic.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
+                    }
                 } else if flows.len() < 24 {
-                    let Ok(permit) = upstream.udp_limit.clone().try_acquire_owned() else { continue; };
+                    let Ok(permit) = upstream.udp_limit.clone().try_acquire_owned() else {
+                        upstream.traffic.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
                     let (sender, receiver) = mpsc::channel(32);
                     let _ = sender.try_send(payload);
                     let relay = relay.clone();
@@ -82,6 +87,8 @@ pub async fn associate(
                         };
                     });
                     flows.insert(key, (sender, task.id()));
+                } else {
+                    upstream.traffic.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -217,6 +224,10 @@ async fn open(
         .map_err(io::Error::other)?;
     let response = response.await.map_err(io::Error::other)?;
     if !response.status().is_success() {
+        upstream
+            .traffic
+            .udp_rejections
+            .fetch_add(1, Ordering::Relaxed);
         return Err(io::Error::other(format!(
             "VPN rejected UDP: {}",
             response.status()
@@ -232,7 +243,16 @@ async fn vpn_flow(
     mut packets: mpsc::Receiver<Bytes>,
     reply: Reply,
 ) -> io::Result<()> {
-    let (_driver, mut send, mut recv) = timeout(TIMEOUT, open(upstream, host, port)).await??;
+    let (_driver, mut send, mut recv) = match timeout(TIMEOUT, open(upstream, host, port)).await {
+        Ok(result) => result?,
+        Err(error) => {
+            upstream
+                .traffic
+                .udp_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(error.into());
+        }
+    };
     let mut pending = Bytes::new();
     let mut payload_len = 0;
     let mut incoming = BytesMut::new();

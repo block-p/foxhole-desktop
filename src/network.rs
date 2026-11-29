@@ -112,9 +112,7 @@ pub fn rank_endpoints(
         return Vec::new();
     };
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     let mut config = tokio_rustls::rustls::ClientConfig::builder()
         .with_root_certificates(roots)

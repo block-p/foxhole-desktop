@@ -1,7 +1,7 @@
 use semver::Version;
 
 pub fn available() -> Option<(String, String)> {
-    let repo = option_env!("FOXHOLE_RELEASE_REPO")?;
+    let repo = option_env!("FOXRAY_RELEASE_REPO")?;
     let (owner, name) = repo.split_once('/')?;
     if [owner, name].into_iter().any(|part| {
         part.is_empty()
@@ -12,7 +12,7 @@ pub fn available() -> Option<(String, String)> {
         return None;
     }
     let endpoint = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
-    let response = crate::http::get(&endpoint, &[("User-Agent", "Foxhole-desktop")]).ok()?;
+    let response = crate::http::get(&endpoint, &[("User-Agent", "Foxray-desktop")]).ok()?;
     if response.status != 200 {
         return None;
     }
@@ -25,25 +25,24 @@ pub fn available() -> Option<(String, String)> {
         "macos" => "zip",
         _ => return None,
     };
-    let prefix = format!("foxhole-{platform}-{arch}-v");
+    let prefix = format!("foxray-{platform}-{arch}-v");
+    let legacy_prefix = format!("foxhole-{platform}-{arch}-v");
     let suffix = format!(".{extension}");
     let current = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
     release
         .as_array()?
         .iter()
-        .filter(|entry| {
-            entry["tag_name"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with("desktop-build-"))
-                && entry["draft"].as_bool() == Some(false)
-        })
+        .filter(|entry| entry["draft"].as_bool() == Some(false))
         .filter_map(|entry| {
             let asset_version = entry["assets"]
                 .as_array()?
                 .iter()
                 .filter_map(|asset| {
                     let name = asset["name"].as_str()?;
-                    let value = name.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+                    let value = name
+                        .strip_prefix(&prefix)
+                        .or_else(|| name.strip_prefix(&legacy_prefix))?
+                        .strip_suffix(&suffix)?;
                     let version = Version::parse(value).ok()?;
                     (version.pre.is_empty() && version > current).then_some(version)
                 })
@@ -51,7 +50,7 @@ pub fn available() -> Option<(String, String)> {
             let tag = entry["tag_name"].as_str()?;
             if !tag
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-.".contains(&byte))
             {
                 return None;
             }
@@ -73,25 +72,28 @@ fn select_release(
     arch: &str,
 ) -> Option<(String, String)> {
     let tag = release["tag_name"].as_str()?;
-    let version = Version::parse(tag.strip_prefix('v')?).ok()?;
     let current = Version::parse(current).ok()?;
-    if version <= current || !version.pre.is_empty() {
-        return None;
-    }
     let extension = match platform {
         "linux" => "deb",
         "windows" => "exe",
         "macos" => "zip",
         _ => return None,
     };
-    let expected_asset = format!("foxhole-{platform}-{arch}-{tag}.{extension}");
-    if !release["assets"].as_array()?.iter().any(|asset| {
-        asset["name"]
-            .as_str()
-            .is_some_and(|name| name == expected_asset)
-    }) {
-        return None;
-    }
+    let prefix = format!("foxray-{platform}-{arch}-v");
+    let legacy_prefix = format!("foxhole-{platform}-{arch}-v");
+    let version = release["assets"]
+        .as_array()?
+        .iter()
+        .filter_map(|asset| {
+            let name = asset["name"].as_str()?;
+            let value = name
+                .strip_prefix(&prefix)
+                .or_else(|| name.strip_prefix(&legacy_prefix))?
+                .strip_suffix(&format!(".{extension}"))?;
+            let version = Version::parse(value).ok()?;
+            (version > current && version.pre.is_empty()).then_some(version)
+        })
+        .max()?;
     Some((
         version.to_string(),
         format!("https://github.com/{repo}/releases/tag/{tag}"),
@@ -106,13 +108,13 @@ mod tests {
     #[test]
     fn selects_only_new_stable_matching_package() {
         let make = |tag: &str, name: &str| json!({"tag_name":tag,"assets":[{"name":name}]});
-        let good = make("v2.0.0", "foxhole-linux-x86_64-v2.0.0.deb");
+        let good = make("v0.1.13", "foxray-linux-x86_64-v2.0.0.deb");
         assert!(select_release(&good, "owner/repo", "1.0.0", "linux", "x86_64").is_some());
         assert!(select_release(&good, "owner/repo", "2.0.0", "linux", "x86_64").is_none());
         assert!(select_release(&good, "owner/repo", "1.0.0", "linux", "aarch64").is_none());
         assert!(
             select_release(
-                &make("v2.0.0", "foxhole-linux-x86_64-v2.0.0.deb.sha256"),
+                &make("v0.1.13", "foxray-linux-x86_64-v2.0.0.deb.sha256"),
                 "owner/repo",
                 "1.0.0",
                 "linux",
@@ -122,7 +124,7 @@ mod tests {
         );
         assert!(
             select_release(
-                &make("v2.0.0-beta.1", "foxhole-linux-x86_64-v2.0.0-beta.1.deb"),
+                &make("v0.1.13", "foxray-linux-x86_64-v2.0.0-beta.1.deb"),
                 "owner/repo",
                 "1.0.0",
                 "linux",

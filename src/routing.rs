@@ -285,7 +285,7 @@ pub fn parse_bypass(value: &str) -> Result<IpCidr, String> {
             .into_iter()
             .any(|network| overlaps(cidr, network.parse().unwrap()))
     {
-        return Err("The network is too broad or overlaps addresses reserved by Foxhole.".into());
+        return Err("The network is too broad or overlaps addresses reserved by Foxray.".into());
     }
     Ok(cidr)
 }

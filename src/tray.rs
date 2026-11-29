@@ -24,7 +24,7 @@ impl ksni::Tray for Tray {
         "foxhole-rs".into()
     }
     fn title(&self) -> String {
-        "Foxhole".into()
+        "Foxray".into()
     }
     fn icon_name(&self) -> String {
         match &self.active {
@@ -43,7 +43,7 @@ impl ksni::Tray for Tray {
     }
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: "Foxhole".into(),
+            title: "Foxray".into(),
             description: self
                 .active
                 .as_ref()
@@ -73,7 +73,7 @@ impl ksni::Tray for Tray {
             .into()
         }
         vec![
-            item("Show Foxhole".into(), Action::Show, true),
+            item("Show Foxray".into(), Action::Show, true),
             SubMenu {
                 label: self
                     .active
@@ -107,7 +107,7 @@ impl ksni::Tray for Tray {
                 Action::Disconnect,
                 self.active.is_some(),
             ),
-            item("Quit Foxhole".into(), Action::Quit, true),
+            item("Quit Foxray".into(), Action::Quit, true),
         ]
     }
 }

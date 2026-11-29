@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     thread,
@@ -28,6 +28,9 @@ use zeroize::Zeroizing;
 pub struct Traffic {
     pub received: AtomicU64,
     pub sent: AtomicU64,
+    pub(crate) udp_queue_drops: AtomicU64,
+    pub(crate) udp_timeouts: AtomicU64,
+    pub(crate) udp_rejections: AtomicU64,
 }
 
 pub const DEFAULT_LOCAL_IP: &str = "127.0.0.1";
@@ -38,7 +41,7 @@ pub fn local_bind(ip: &str, port: &str) -> Result<SocketAddr, String> {
         .parse::<IpAddr>()
         .map_err(|_| "Enter a valid loopback IP address (127.x.x.x or ::1).".to_owned())?;
     if !ip.is_loopback() {
-        return Err("Foxhole only binds the local proxy to loopback addresses for safety.".into());
+        return Err("Foxray only binds the local proxy to loopback addresses for safety.".into());
     }
     let port = port
         .parse::<u16>()
@@ -78,6 +81,7 @@ pub struct Proxy {
     pub upstream: SocketAddr,
     pub traffic: Arc<Traffic>,
     pub initial_ip: Option<network::PublicIp>,
+    recovering: Arc<AtomicBool>,
     failure: Arc<RwLock<Option<String>>>,
     ip_routes: [bool; 2],
     stop: Option<oneshot::Sender<()>>,
@@ -138,27 +142,38 @@ impl Proxy {
                 let tls = tls.clone();
                 let name = name.clone();
                 candidates.spawn(async move {
-                    tokio::time::timeout(Duration::from_secs(8), async {
-                        let stream = TcpStream::connect(address).await?;
-                        tls.connect(name, stream).await?;
-                        Ok::<_, io::Error>(address)
+                    match tokio::time::timeout(Duration::from_secs(12), async {
+                        let stream = TcpStream::connect(address)
+                            .await
+                            .map_err(|error| format!("TCP connection failed: {error}"))?;
+                        tls.connect(name, stream)
+                            .await
+                            .map_err(|error| format!("TLS handshake failed: {error}"))?;
+                        Ok::<_, String>(address)
                     })
                     .await
-                    .ok()?
-                    .ok()
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err("Connection timed out (TCP or TLS).".to_owned()),
+                    }
                 });
             }
+            let mut last_error = None;
             while let Some(candidate) = candidates.join_next().await {
-                if let Ok(Some(address)) = candidate {
-                    let listener = TcpListener::bind(
-                        bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-                    )
-                    .await
-                    .map_err(|e| format!("Could not start local proxy: {e}"))?;
-                    return Ok((address, listener));
+                match candidate {
+                    Ok(Ok(address)) => {
+                        let listener = TcpListener::bind(
+                            bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                        )
+                        .await
+                        .map_err(|e| format!("Could not start local proxy: {e}"))?;
+                        return Ok((address, listener));
+                    }
+                    Ok(Err(error)) => last_error = Some(error),
+                    Err(_) => last_error = Some("Connection task failed.".into()),
                 }
             }
-            Err("Could not establish TLS with the selected VPN server.".to_owned())
+            Err(last_error.unwrap_or_else(|| "No VPN server address responded.".into()))
         })?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         let (stop, stop_rx) = oneshot::channel();
@@ -166,6 +181,8 @@ impl Proxy {
         let failure = Arc::new(RwLock::new(None));
         let ip_routes =
             ["ipwho.is", "api.ipify.org"].map(|host| rules.proxy_path(host) == Path::Vpn);
+        let health_hosts = ["example.com", "www.mozilla.org"]
+            .map(|host| (host, rules.proxy_path(host) == Path::Vpn));
         let state = Arc::new(Upstream {
             address: upstream,
             rules,
@@ -177,10 +194,19 @@ impl Proxy {
             traffic: traffic.clone(),
         });
         let worker_failure = failure.clone();
+        let recovering = Arc::new(AtomicBool::new(false));
+        let worker_recovering = recovering.clone();
         let worker = thread::Builder::new()
             .name("foxhole-proxy".into())
             .spawn(move || {
-                rt.block_on(run(listener, state, account, stop_rx, worker_failure));
+                rt.block_on(run(
+                    listener,
+                    state,
+                    account,
+                    stop_rx,
+                    worker_failure,
+                    worker_recovering,
+                ));
                 rt.shutdown_background();
             })
             .map_err(|e| e.to_string())?;
@@ -191,14 +217,24 @@ impl Proxy {
             traffic,
             initial_ip: None,
             failure,
+            recovering,
             ip_routes,
             stop: Some(stop),
             worker,
         };
-        proxy.initial_ip = Some(
-            network::proxy_public_ip(proxy.local, proxy.ip_routes)
-                .map_err(|err| format!("VPN traffic could not be verified. {err}"))?,
-        );
+        match network::proxy_public_ip(proxy.local, proxy.ip_routes) {
+            Ok(ip) => proxy.initial_ip = Some(ip),
+            Err(error) => {
+                let reachable = health_hosts.into_iter().any(|(host, through_vpn)| {
+                    through_vpn
+                        && crate::http::get_via_proxy(&format!("https://{host}/"), proxy.local)
+                            .is_ok_and(|response| (200..400).contains(&response.status))
+                });
+                if !reachable {
+                    return Err(format!("VPN traffic could not be verified. {error}"));
+                }
+            }
+        }
         Ok(proxy)
     }
 
@@ -211,6 +247,10 @@ impl Proxy {
         let _ = self.worker.join();
     }
 
+    pub fn recovering(&self) -> bool {
+        self.recovering.load(Ordering::Relaxed)
+    }
+
     pub fn failure(&self) -> Option<String> {
         self.failure.read().unwrap().clone()
     }
@@ -218,9 +258,7 @@ impl Proxy {
 
 fn root_certificates() -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     roots
 }
@@ -242,28 +280,39 @@ async fn run(
     account: FirefoxAccount,
     mut stop: oneshot::Receiver<()>,
     failure: Arc<RwLock<Option<String>>>,
+    recovering: Arc<AtomicBool>,
 ) {
     let mut clients = JoinSet::new();
     let mut renewal = JoinSet::new();
+    let mut health = JoinSet::new();
     let local_proxy = listener.local_addr().ok();
-    let mut last_renewal_error: Option<String> = None;
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    let mut next_renewal = Instant::now();
+    let mut next_probe = Instant::now() + Duration::from_secs(30);
+    let mut retry = Duration::from_secs(2);
+    let mut failed_probes = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = &mut stop => break,
             _ = tick.tick() => {
+                let now = Instant::now();
                 let expires = upstream.pass.read().unwrap().expires;
-                if expires <= Instant::now() {
-                    *failure.write().unwrap() = Some(match last_renewal_error.take() {
-                        Some(error) => format!("VPN permission expired; renewal failed: {error}"),
-                        None => "VPN permission expired. Reconnect to try again.".into(),
-                    });
-                    break;
+                if expires <= now {
+                    if !recovering.swap(true, Ordering::Relaxed) {
+                        clients.abort_all();
+                    }
+                } else if now >= next_probe && health.is_empty() {
+                    let upstream = upstream.clone();
+                    health.spawn(async move { probe(&upstream).await });
                 }
-                if expires.saturating_duration_since(Instant::now()) <= Duration::from_secs(90) && renewal.is_empty() {
+                if expires.saturating_duration_since(now) <= Duration::from_secs(90)
+                    && now >= next_renewal && renewal.is_empty()
+                {
                     let account = account.clone();
+                    let via_proxy = local_proxy.filter(|_| expires > now && !recovering.load(Ordering::Relaxed));
                     renewal.spawn_blocking(move || {
-                        if let Some(proxy) = local_proxy {
+                        if let Some(proxy) = via_proxy {
                             crate::http::with_renewal_proxy(proxy, || auth::request_vpn_token(&account))
                                 .or_else(|_| auth::request_vpn_token(&account))
                         } else {
@@ -273,22 +322,38 @@ async fn run(
                 }
             }
             result = renewal.join_next(), if !renewal.is_empty() => {
-                match result {
-                    Some(Ok(Ok(pass))) => {
-                        *upstream.pass.write().unwrap() = pass;
-                        last_renewal_error = None;
+                if let Some(Ok(Ok(pass))) = result {
+                    *upstream.pass.write().unwrap() = pass;
+                    retry = Duration::from_secs(2);
+                    next_renewal = Instant::now() + retry;
+                    if recovering.load(Ordering::Relaxed) {
+                        next_probe = Instant::now();
                     }
-                    Some(Ok(Err(error))) => last_renewal_error = Some(error),
-                    Some(Err(_)) => last_renewal_error = Some("Renewal process failed.".into()),
-                    None => {}
+                } else {
+                    next_renewal = Instant::now() + retry;
+                    retry = (retry * 2).min(Duration::from_secs(60));
+                }
+            }
+            result = health.join_next(), if !health.is_empty() => {
+                if matches!(result, Some(Ok(true))) && upstream.pass.read().unwrap().expires > Instant::now() {
+                    failed_probes = 0;
+                    recovering.store(false, Ordering::Relaxed);
+                    next_probe = Instant::now() + Duration::from_secs(30);
+                } else {
+                    failed_probes = (failed_probes + 1).min(6);
+                    if failed_probes >= 3 && !recovering.swap(true, Ordering::Relaxed) {
+                        clients.abort_all();
+                    }
+                    next_probe = Instant::now() + Duration::from_secs(2_u64.pow(failed_probes).min(60));
                 }
             }
             connection = listener.accept(), if clients.len() < 256 => {
                 match connection {
-                    Ok((client, _)) => {
+                    Ok((client, _)) if !recovering.load(Ordering::Relaxed) => {
                         let upstream = upstream.clone();
                         clients.spawn(async move { let _ = serve(client, upstream).await; });
                     }
+                    Ok(_) => {}
                     Err(error) => {
                         *failure.write().unwrap() = Some(format!("Local proxy stopped: {error}"));
                         break;
@@ -298,6 +363,42 @@ async fn run(
             _ = clients.join_next(), if !clients.is_empty() => {}
         }
     }
+    let traffic = &upstream.traffic;
+    let drops = traffic
+        .udp_queue_drops
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let timeouts = traffic
+        .udp_timeouts
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let rejections = traffic
+        .udp_rejections
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if drops != 0 || timeouts != 0 || rejections != 0 {
+        eprintln!(
+            "Foxray UDP: queue drops={drops}, setup timeouts={timeouts}, upstream rejections={rejections}"
+        );
+    }
+}
+
+async fn probe(upstream: &Upstream) -> bool {
+    for host in ["example.com", "www.mozilla.org"] {
+        let check = async {
+            let proxy = connect(upstream, &format!("{host}:443")).await?;
+            let name = ServerName::try_from(host).map_err(io::Error::other)?;
+            let mut origin = upstream.tls.connect(name, proxy).await?;
+            let request = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            origin.write_all(request.as_bytes()).await?;
+            let headers = read_headers(&mut origin, Vec::new()).await?;
+            Ok::<_, io::Error>(headers.starts_with(b"HTTP/1."))
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), check).await,
+            Ok(Ok(true))
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()> {

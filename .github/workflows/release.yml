@@ -30,7 +30,7 @@ jobs:
             arch: x86_64
     runs-on: ${{ matrix.runner }}
     env:
-      FOXHOLE_RELEASE_REPO: block-p/foxhole-releases
+      FOXRAY_RELEASE_REPO: block-p/foxray-releases
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
     steps:
@@ -57,41 +57,47 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libvulkan-dev
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: choco install nsis --yes --no-progress
       - name: Build and package
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-          asset="foxhole-$PLATFORM-$ARCH-v$version"
+          asset="foxray-$PLATFORM-$ARCH-v$version"
           case "$PLATFORM" in
             linux)
               ./package-deb.sh
-              cp "dist/foxhole-rs_${version}_$(dpkg --print-architecture).deb" "release/$asset.deb"
+              cp "dist/foxray_${version}_$(dpkg --print-architecture).deb" "release/$asset.deb"
               ;;
             macos)
               cargo build --release --locked
-              mkdir -p "bundle/Foxhole.app/Contents/MacOS"
-              cp target/release/foxhole-rs "bundle/Foxhole.app/Contents/MacOS/foxhole-rs"
-              cat > "bundle/Foxhole.app/Contents/Info.plist" <<PLIST
+              mkdir -p "bundle/Foxray.app/Contents/MacOS"
+              cp target/release/foxhole-rs "bundle/Foxray.app/Contents/MacOS/foxhole-rs"
+              cat > "bundle/Foxray.app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
             <key>CFBundleExecutable</key><string>foxhole-rs</string>
             <key>CFBundleIdentifier</key><string>io.github.block-p.foxhole-rs</string>
-            <key>CFBundleName</key><string>Foxhole</string>
+            <key>CFBundleName</key><string>Foxray</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>$version</string>
           </dict>
           </plist>
           PLIST
-              codesign --force --sign - "bundle/Foxhole.app"
-              ditto -c -k --keepParent "bundle/Foxhole.app" "release/$asset.zip"
+              codesign --force --sign - "bundle/Foxray.app"
+              ditto -c -k --keepParent "bundle/Foxray.app" "release/$asset.zip"
               ;;
             windows)
               cargo build --release --locked
               cp target/release/foxhole-rs.exe "release/$asset.exe"
+              "/c/Program Files (x86)/NSIS/makensis.exe" packaging/windows/installer.nsi
+              mv release/foxray-windows-x86_64-setup.exe "release/foxray-windows-x86_64-v$version-setup.exe"
               cp assets/wintun/LICENSE.txt release/wintun-LICENSE.txt
               ;;
           esac
@@ -104,7 +110,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: foxhole-${{ matrix.platform }}-${{ matrix.arch }}
+          name: foxray-${{ matrix.platform }}-${{ matrix.arch }}
           path: release/*
           if-no-files-found: error
 
@@ -122,4 +128,4 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "Foxray Desktop $GITHUB_REF_NAME"

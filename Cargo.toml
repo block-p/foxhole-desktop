@@ -1,8 +1,8 @@
 [package]
 name = "foxhole-rs"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
-description = "A Rust and GPUI desktop VPN client inspired by Foxhole"
+description = "Foxray Rust and GPUI desktop VPN client"
 license = "MIT"
 
 [dependencies]
@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
+webpki-roots = "1"
 tun2proxy = { version = "0.8.7", default-features = false, features = ["unshare"] }
 tun = { version = "0.8", features = ["async", "verify_binary_signature"] }
 tproxy-config = { version = "7", default-features = false }

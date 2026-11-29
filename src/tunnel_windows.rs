@@ -223,7 +223,7 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
         match TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)) {
             Ok(stream) => break stream,
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(150)),
-            Err(_) => return Err("Foxhole closed before the tunnel helper connected.".into()),
+            Err(_) => return Err("Foxray closed before the tunnel helper connected.".into()),
         }
     };
     control
@@ -258,7 +258,7 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             );
         }
     }
-    if local.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+    if !local.ip().is_loopback()
         || local.port() == 0
         || !upstream.is_ipv4()
         || upstream.port() == 0
@@ -304,7 +304,7 @@ fn run_helper(
         let address: IpAddr = TUN_ADDRESS.into();
         let netmask: IpAddr = TUN_NETMASK.into();
         let dll_path = extract_wintun()?;
-        let name = "Foxhole";
+        let name = "Foxray";
         let mut config = tun::Configuration::default();
         config
             .tun_name(name)
@@ -406,7 +406,9 @@ fn remove_ipv6_default_route(adapter: &str) -> Result<(), String> {
 }
 
 fn run_powershell(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
     let output = Command::new("powershell.exe")
+        .creation_flags(0x08000000)
         .args([
             "-NoProfile",
             "-NonInteractive",

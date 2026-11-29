@@ -1,11 +1,11 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Foxhole VPN
+Name=Foxray
 GenericName=VPN Client
-Comment=Connect to Mozilla VPN with Foxhole
+Comment=Connect to Mozilla VPN with Foxray
 Exec=/usr/bin/foxhole-rs
-Icon=foxhole-rs
+Icon=foxray
 Terminal=false
 Categories=Network;
 Keywords=VPN;Mozilla;Firefox;Privacy;

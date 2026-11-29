@@ -43,12 +43,78 @@ struct Connection {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     tunnel: Option<tunnel::Tunnel>,
     proxy: proxy::Proxy,
+    #[cfg(target_os = "linux")]
+    system_proxy: Option<SystemProxy>,
     country: String,
     country_code: String,
     kill_switch: bool,
     failed: bool,
+    recovering: bool,
     #[cfg(target_os = "linux")]
     apps: Vec<app_vpn::AppSession>,
+}
+
+#[cfg(target_os = "linux")]
+struct SystemProxy {
+    values: Vec<(&'static str, &'static str, String)>,
+}
+
+#[cfg(target_os = "linux")]
+impl SystemProxy {
+    fn enable(address: std::net::SocketAddr) -> Result<Self, String> {
+        let keys = [
+            ("org.gnome.system.proxy", "mode"),
+            ("org.gnome.system.proxy.http", "host"),
+            ("org.gnome.system.proxy.http", "port"),
+            ("org.gnome.system.proxy.https", "host"),
+            ("org.gnome.system.proxy.https", "port"),
+        ];
+        let mut values = Vec::new();
+        for (schema, key) in keys {
+            let output = std::process::Command::new("gsettings")
+                .args(["get", schema, key])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err("Could not read system proxy settings".into());
+            }
+            values.push((
+                schema,
+                key,
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            ));
+        }
+        let guard = Self { values };
+        let host = address.ip().to_string();
+        let port = address.port().to_string();
+        for (schema, key, value) in [
+            ("org.gnome.system.proxy.http", "host", host.as_str()),
+            ("org.gnome.system.proxy.http", "port", port.as_str()),
+            ("org.gnome.system.proxy.https", "host", host.as_str()),
+            ("org.gnome.system.proxy.https", "port", port.as_str()),
+            ("org.gnome.system.proxy", "mode", "manual"),
+        ] {
+            let status = std::process::Command::new("gsettings")
+                .args(["set", schema, key, value])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("Could not set system proxy".into());
+            }
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SystemProxy {
+    fn drop(&mut self) {
+        for (schema, key, value) in self.values.iter().rev() {
+            let _ = std::process::Command::new("gsettings")
+                .args(["set", schema, key, value])
+                .status();
+        }
+    }
 }
 
 const BACKGROUND: u32 = 0x101311;
@@ -99,10 +165,12 @@ struct FoxholeApp {
     account_request: u64,
     connection: Option<Connection>,
     connecting: bool,
+    cancel_connect: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     disconnecting: bool,
     installing: bool,
     helper_installed: bool,
     connection_error: Option<SharedString>,
+    use_system_proxy: bool,
     proxy_ip: String,
     proxy_port: String,
     proxy_config_error: Option<SharedString>,
@@ -187,7 +255,7 @@ impl FoxholeApp {
     fn open_firefox(&mut self, cx: &mut Context<Self>) {
         self.account_status = match account::open_firefox_sign_in() {
             Ok(()) => {
-                "Firefox opened. Sign in there, then return to Foxhole and press Connect.".into()
+                "Firefox opened. Sign in there, then return to Foxray and press Connect.".into()
             }
             Err(error) => error.into(),
         };
@@ -276,7 +344,7 @@ impl FoxholeApp {
         self.account_request += 1;
         self.account = None;
         self.account_busy = false;
-        self.account_status = "Signed out of Foxhole. Your Firefox sign-in stays unchanged.".into();
+        self.account_status = "Signed out of Foxray. Your Firefox sign-in stays unchanged.".into();
         cx.notify();
     }
     fn candidates(&self) -> Vec<Candidate> {
@@ -528,6 +596,8 @@ impl FoxholeApp {
         }
         let Some(account) = self.account.clone() else {
             self.connecting = true;
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.cancel_connect = Some(cancel.clone());
             self.connection_error = None;
             cx.notify();
             cx.spawn(async move |this, cx| {
@@ -535,7 +605,13 @@ impl FoxholeApp {
                     .background_spawn(async { account::check_firefox_account() })
                     .await;
                 let _ = this.update(cx, |this, cx| {
+                    if cancel.load(Ordering::Relaxed) {
+                        this.disconnecting = false;
+                        cx.notify();
+                        return;
+                    }
                     this.connecting = false;
+                    this.cancel_connect = None;
                     this.apply_firefox_account(state);
                     if this.account.is_some() {
                         this.connect_on(bind, cx);
@@ -550,7 +626,12 @@ impl FoxholeApp {
         };
         let automatic = self.selected.is_none();
         let whole_system = self.whole_system;
+        #[cfg(target_os = "linux")]
+        let use_system_proxy = self.use_system_proxy;
         self.connecting = true;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancel_connect = Some(cancel.clone());
+        let worker_cancel = cancel.clone();
         self.public_ip = None;
         self.ip_revealed = false;
         self.connection_error = None;
@@ -588,6 +669,9 @@ impl FoxholeApp {
                         "No VPN server responded. Try Ping or pick a region.".to_owned();
                     let mut active = None;
                     for index in order.into_iter().take(4) {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return Err("Connection cancelled.".into());
+                        }
                         let entry = &candidates[index];
                         match proxy::Proxy::start(
                             account.clone(),
@@ -612,7 +696,11 @@ impl FoxholeApp {
                         }
                     }
                     let (mut proxy, country, country_code) = active.ok_or(last_error)?;
-                    let mut ip = proxy.initial_ip.take().unwrap();
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        proxy.stop_and_wait();
+                        return Err("Connection cancelled.".into());
+                    }
+                    let mut ip = proxy.initial_ip.take();
                     #[cfg(target_os = "linux")]
                     let tunnel = if whole_system {
                         let (tunnel, system_ip) = tunnel::Tunnel::start(
@@ -621,9 +709,7 @@ impl FoxholeApp {
                             rules.kill_switch,
                             &rules.bypass,
                         )?;
-                        if system_ip.address != ip.address {
-                            ip = system_ip;
-                        }
+                        ip = system_ip;
                         Some(tunnel)
                     } else {
                         None
@@ -636,13 +722,27 @@ impl FoxholeApp {
                             rules.kill_switch,
                             &rules.bypass,
                         )?;
-                        if system_ip.address != ip.address {
-                            ip = system_ip;
-                        }
+                        ip = Some(system_ip);
                         Some(tunnel)
                     } else {
                         None
                     };
+                    #[cfg(target_os = "linux")]
+                    let system_proxy = if use_system_proxy && !whole_system {
+                        Some(SystemProxy::enable(proxy.local)?)
+                    } else {
+                        None
+                    };
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
+                        if let Some(tunnel) = tunnel {
+                            let _ = tunnel.wait_for_cleanup();
+                        }
+                        #[cfg(target_os = "linux")]
+                        drop(system_proxy);
+                        proxy.stop_and_wait();
+                        return Err("Connection cancelled.".into());
+                    }
                     Ok((
                         Connection {
                             #[cfg(target_os = "linux")]
@@ -650,10 +750,13 @@ impl FoxholeApp {
                             #[cfg(target_os = "windows")]
                             tunnel,
                             proxy,
+                            #[cfg(target_os = "linux")]
+                            system_proxy,
                             country,
                             country_code,
                             kill_switch: whole_system && rules.kill_switch,
                             failed: false,
+                            recovering: false,
                             #[cfg(target_os = "linux")]
                             apps: Vec::new(),
                         },
@@ -662,12 +765,38 @@ impl FoxholeApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok((connection, _)) = result {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_spawn(async move {
+                                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                                if let Some(tunnel) = connection.tunnel {
+                                    let _ = tunnel.wait_for_cleanup();
+                                }
+                                connection.proxy.stop_and_wait();
+                            })
+                            .await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.disconnecting = false;
+                                this.cancel_connect = None;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    } else {
+                        this.disconnecting = false;
+                        this.cancel_connect = None;
+                    }
+                    cx.notify();
+                    return;
+                }
                 this.connecting = false;
+                this.cancel_connect = None;
                 match result {
                     Ok((connection, ip)) => {
                         this.speeds = (0, 0);
                         this.connection = Some(connection);
-                        this.public_ip = Some(ip);
+                        this.public_ip = ip;
                         this.ip_error = None;
                         this.update_tray_connection();
                     }
@@ -721,6 +850,14 @@ impl FoxholeApp {
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.cancel_connect {
+            cancel.store(true, Ordering::Relaxed);
+            self.connecting = false;
+            self.disconnecting = true;
+            self.connection_error = None;
+            cx.notify();
+            return;
+        }
         self.stop_connection(false, cx);
     }
 
@@ -760,6 +897,8 @@ impl FoxholeApp {
                         .map(|_| ());
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     let result = Ok(());
+                    #[cfg(target_os = "linux")]
+                    drop(connection.system_proxy.take());
                     connection.proxy.stop_and_wait();
                     result
                 })
@@ -893,6 +1032,19 @@ impl FoxholeApp {
             self.connection_error = Some(error.into());
             return;
         }
+        let recovering = connection.proxy.recovering();
+        if connection.recovering != recovering {
+            connection.recovering = recovering;
+            cx.notify();
+            if recovering {
+                self.ip_request += 1;
+                self.ip_busy = false;
+                self.public_ip = None;
+            } else {
+                self.refresh_ip(cx);
+                return;
+            }
+        }
         let old = (self.speeds, self.traffic.map(|(_, down, up)| (down, up)));
         let now = Instant::now();
         let down = connection.proxy.traffic.received.load(Ordering::Relaxed);
@@ -960,7 +1112,7 @@ impl Render for FoxholeApp {
                                 div()
                                     .text_size(px(18.))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .child("foxhole"),
+                                    .child("foxray"),
                             )
                             .child(
                                 div()
@@ -1011,14 +1163,14 @@ impl Render for FoxholeApp {
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
                             .child(if self.connection.is_some() {
-                                "Foxhole · Connected"
+                                "Foxray · Connected"
                             } else {
-                                "Foxhole · Offline"
+                                "Foxray · Offline"
                             }),
                     )
                     .when(self.account.is_some() && !self.connecting, |el| {
                         el.child(
-                            button("sign-out-sidebar", "Sign out of Foxhole", false)
+                            button("sign-out-sidebar", "Sign out of Foxray", false)
                                 .w_full()
                                 .mt(px(12.))
                                 .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
@@ -1413,7 +1565,12 @@ impl FoxholeApp {
         let card_error = self
             .connection_error
             .clone()
-            .or_else(|| self.proxy_config_error.clone());
+            .or_else(|| self.proxy_config_error.clone())
+            .or_else(|| {
+                connected
+                    .filter(|connection| connection.recovering)
+                    .map(|_| "Reconnecting to the same country…".into())
+            });
         let location = connected
             .filter(|connection| !connection.failed)
             .map(|connection| connection.country.as_str())
@@ -1494,8 +1651,10 @@ impl FoxholeApp {
                             .child(location),
                     )
                     .child({
-                        let disconnect = connected.is_some();
-                        let pending = self.connecting || self.disconnecting;
+                        let disconnect = connected.is_some() || self.connecting;
+                        let active = connected
+                            .is_some_and(|connection| !connection.failed && !connection.recovering);
+                        let pending = self.disconnecting;
                         div()
                             .relative()
                             .id("vpn-power")
@@ -1514,10 +1673,10 @@ impl FoxholeApp {
                             .justify_center()
                             .rounded(px(28.))
                             .cursor_pointer()
-                            .bg(rgb(if disconnect { PANEL_HIGHLIGHT } else { GREEN }))
+                            .bg(rgb(if active { GREEN } else { PANEL_HIGHLIGHT }))
                             .border_1()
-                            .border_color(rgb(if disconnect { BORDER } else { GREEN }))
-                            .text_color(rgb(if disconnect { TEXT } else { BACKGROUND }))
+                            .border_color(rgb(if active { GREEN } else { BORDER }))
+                            .text_color(rgb(if active { BACKGROUND } else { TEXT }))
                             .child(icons::icon_sized(
                                 if disconnect { "power-active" } else { "power" },
                                 34.,
@@ -1715,7 +1874,20 @@ impl FoxholeApp {
                 .on_key_down(cx.listener(|this, event, _, cx| {
                     this.edit_proxy_field(ProxyField::Port, event, cx)
                 })),
-            ));
+            ))
+            .when(cfg!(target_os = "linux"), |el| {
+                el.child(
+                    button("system-proxy", "Use system proxy", self.use_system_proxy).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if this.connection.is_none() && !this.connecting && !this.disconnecting
+                            {
+                                this.use_system_proxy = !this.use_system_proxy;
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                )
+            });
         let metrics = div()
             .flex()
             .gap_2()
@@ -1880,7 +2052,7 @@ impl FoxholeApp {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(format!("Foxhole {version} is available"))
+                        .child(format!("Foxray {version} is available"))
                         .child(
                             button("download-update", "Get update", true)
                                 .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
@@ -2176,7 +2348,7 @@ impl FoxholeApp {
                     .whitespace_normal()
                     .text_size(px(14.))
                     .text_color(rgb(MUTED))
-                    .child("Foxhole uses the sign-in already stored by Firefox. Your password is never requested here."),
+                    .child("Foxray uses the sign-in already stored by Firefox. Your password is never requested here."),
             )
             .child(
                 div()
@@ -2486,7 +2658,7 @@ fn show_window(app: gpui::Entity<FoxholeApp>, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            window.set_window_title("Foxhole");
+            window.set_window_title("Foxray");
             let root = app.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let _ = root.update(cx, |app, cx| app.close_window(window, cx));
@@ -2496,7 +2668,7 @@ fn show_window(app: gpui::Entity<FoxholeApp>, cx: &mut App) {
         },
     );
     if let Err(error) = result {
-        eprintln!("Could not open Foxhole: {error}");
+        eprintln!("Could not open Foxray: {error}");
         cx.quit();
     }
     cx.activate(true);
@@ -2600,6 +2772,7 @@ fn main() {
                     account_request: 0,
                     connection: None,
                     connecting: false,
+                    cancel_connect: None,
                     disconnecting: false,
                     installing: false,
                     #[cfg(target_os = "linux")]
@@ -2609,6 +2782,7 @@ fn main() {
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     helper_installed: false,
                     connection_error: None,
+                    use_system_proxy: false,
                     proxy_ip: proxy_ip.clone(),
                     proxy_port: proxy_port.clone(),
                     proxy_config_error: None,
@@ -2667,17 +2841,17 @@ fn main() {
                 cx.on_action(|_: &QuitFoxhole, cx| cx.quit());
                 cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitFoxhole, None)]);
                 cx.set_menus([gpui::Menu {
-                    name: "Foxhole".into(),
+                    name: "Foxray".into(),
                     disabled: false,
                     items: vec![
-                        gpui::MenuItem::action("Show Foxhole", ShowFoxhole),
-                        gpui::MenuItem::action("Quit Foxhole", QuitFoxhole),
+                        gpui::MenuItem::action("Show Foxray", ShowFoxhole),
+                        gpui::MenuItem::action("Quit Foxray", QuitFoxhole),
                     ],
                 }]);
-                cx.set_dock_menu(vec![gpui::MenuItem::action("Show Foxhole", ShowFoxhole)]);
+                cx.set_dock_menu(vec![gpui::MenuItem::action("Show Foxray", ShowFoxhole)]);
             }
             show_window(app.clone(), cx);
-            if option_env!("FOXHOLE_RELEASE_REPO").is_some() {
+            if option_env!("FOXRAY_RELEASE_REPO").is_some() {
                 app.update(cx, |_, cx| {
                     cx.spawn(async move |this, cx| {
                         let update = cx.background_spawn(async { updates::available() }).await;

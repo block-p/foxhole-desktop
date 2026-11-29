@@ -25,7 +25,7 @@ impl Tunnel {
         upstream: SocketAddr,
         kill_switch: bool,
         bypass: &[cidr::IpCidr],
-    ) -> Result<(Self, network::PublicIp), String> {
+    ) -> Result<(Self, Option<network::PublicIp>), String> {
         if !installed() {
             return Err("Install the system tunnel helper or choose Proxy only.".into());
         }
@@ -34,7 +34,7 @@ impl Tunnel {
                 && is_tunnel(&device)
             {
                 return Err(format!(
-                    "Another tunnel is routing traffic ({device}). Disconnect it before starting Foxhole's system tunnel."
+                    "Another tunnel is routing traffic ({device}). Disconnect it before starting Foxray's system tunnel."
                 ));
             }
         }
@@ -89,9 +89,19 @@ impl Tunnel {
             .iter()
             .any(|target| route_via(target, &name))
         {
-            return Err("The system did not route both IPv4 and IPv6 through Foxhole.".into());
+            return Err("The system did not route both IPv4 and IPv6 through Foxray.".into());
         }
-        let ip = verify_public_ip(&name)?;
+        let ip = match verify_public_ip(&name) {
+            Ok(ip) => Some(ip),
+            Err(_)
+                if ["example.com", "www.mozilla.org"]
+                    .into_iter()
+                    .any(|host| https_reachable(&name, host)) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         Ok((tunnel, ip))
     }
 
@@ -180,6 +190,17 @@ fn ip_json(args: &[&str]) -> Option<serde_json::Value> {
         return None;
     }
     serde_json::from_slice(&out.stdout).ok()
+}
+
+fn https_reachable(interface: &str, host: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    (host, 443).to_socket_addrs().is_ok_and(|mut addresses| {
+        addresses.any(|address| {
+            route_via(&address.ip().to_string(), interface)
+                && crate::http::get_at(&format!("https://{host}/"), address)
+                    .is_ok_and(|response| (200..400).contains(&response.status))
+        })
+    })
 }
 
 pub fn verify_public_ip(interface: &str) -> Result<network::PublicIp, String> {
