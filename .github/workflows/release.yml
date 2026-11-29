@@ -96,7 +96,7 @@ jobs:
             windows)
               cargo build --release --locked
               cp target/release/foxray.exe "release/$asset.exe"
-              "/c/Program Files (x86)/NSIS/makensis.exe" packaging/windows/installer.nsi
+              (cd packaging/windows && "/c/Program Files (x86)/NSIS/makensis.exe" installer.nsi)
               mv release/foxray-windows-x86_64-setup.exe "release/foxray-windows-x86_64-v$version-setup.exe"
               cp assets/wintun/LICENSE.txt release/wintun-LICENSE.txt
               ;;
