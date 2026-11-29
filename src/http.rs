@@ -93,9 +93,7 @@ fn request(
     }
 
     let mut roots = RootCertStore::empty();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     let mut config = ClientConfig::builder()
         .with_root_certificates(roots)

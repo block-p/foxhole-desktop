@@ -138,27 +138,34 @@ impl Proxy {
                 let tls = tls.clone();
                 let name = name.clone();
                 candidates.spawn(async move {
-                    tokio::time::timeout(Duration::from_secs(8), async {
-                        let stream = TcpStream::connect(address).await?;
-                        tls.connect(name, stream).await?;
-                        Ok::<_, io::Error>(address)
-                    })
-                    .await
-                    .ok()?
-                    .ok()
+                    match tokio::time::timeout(Duration::from_secs(12), async {
+                        let stream = TcpStream::connect(address).await
+                            .map_err(|error| format!("TCP connection failed: {error}"))?;
+                        tls.connect(name, stream).await
+                            .map_err(|error| format!("TLS handshake failed: {error}"))?;
+                        Ok::<_, String>(address)
+                    }).await {
+                        Ok(result) => result,
+                        Err(_) => Err("Connection timed out (TCP or TLS).".to_owned()),
+                    }
                 });
             }
+            let mut last_error = None;
             while let Some(candidate) = candidates.join_next().await {
-                if let Ok(Some(address)) = candidate {
-                    let listener = TcpListener::bind(
-                        bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-                    )
-                    .await
-                    .map_err(|e| format!("Could not start local proxy: {e}"))?;
-                    return Ok((address, listener));
+                match candidate {
+                    Ok(Ok(address)) => {
+                        let listener = TcpListener::bind(
+                            bind.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                        )
+                        .await
+                        .map_err(|e| format!("Could not start local proxy: {e}"))?;
+                        return Ok((address, listener));
+                    }
+                    Ok(Err(error)) => last_error = Some(error),
+                    Err(_) => last_error = Some("Connection task failed.".into()),
                 }
             }
-            Err("Could not establish TLS with the selected VPN server.".to_owned())
+            Err(last_error.unwrap_or_else(|| "No VPN server address responded.".into()))
         })?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         let (stop, stop_rx) = oneshot::channel();
@@ -218,9 +225,7 @@ impl Proxy {
 
 fn root_certificates() -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     roots
 }
