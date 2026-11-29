@@ -187,7 +187,7 @@ impl FoxholeApp {
     fn open_firefox(&mut self, cx: &mut Context<Self>) {
         self.account_status = match account::open_firefox_sign_in() {
             Ok(()) => {
-                "Firefox opened. Sign in there, then return to Foxhole and press Connect.".into()
+                "Firefox opened. Sign in there, then return to Foxray and press Connect.".into()
             }
             Err(error) => error.into(),
         };
@@ -960,7 +960,7 @@ impl Render for FoxholeApp {
                                 div()
                                     .text_size(px(18.))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .child("foxhole"),
+                                    .child("foxray"),
                             )
                             .child(
                                 div()
@@ -1011,9 +1011,9 @@ impl Render for FoxholeApp {
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
                             .child(if self.connection.is_some() {
-                                "Foxhole · Connected"
+                                "Foxray · Connected"
                             } else {
-                                "Foxhole · Offline"
+                                "Foxray · Offline"
                             }),
                     )
                     .when(self.account.is_some() && !self.connecting, |el| {
@@ -1880,7 +1880,7 @@ impl FoxholeApp {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(format!("Foxhole {version} is available"))
+                        .child(format!("Foxray {version} is available"))
                         .child(
                             button("download-update", "Get update", true)
                                 .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
@@ -2176,7 +2176,7 @@ impl FoxholeApp {
                     .whitespace_normal()
                     .text_size(px(14.))
                     .text_color(rgb(MUTED))
-                    .child("Foxhole uses the sign-in already stored by Firefox. Your password is never requested here."),
+                    .child("Foxray uses the sign-in already stored by Firefox. Your password is never requested here."),
             )
             .child(
                 div()
@@ -2486,7 +2486,7 @@ fn show_window(app: gpui::Entity<FoxholeApp>, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            window.set_window_title("Foxhole");
+            window.set_window_title("Foxray");
             let root = app.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let _ = root.update(cx, |app, cx| app.close_window(window, cx));
@@ -2667,7 +2667,7 @@ fn main() {
                 cx.on_action(|_: &QuitFoxhole, cx| cx.quit());
                 cx.bind_keys([gpui::KeyBinding::new("cmd-q", QuitFoxhole, None)]);
                 cx.set_menus([gpui::Menu {
-                    name: "Foxhole".into(),
+                    name: "Foxray".into(),
                     disabled: false,
                     items: vec![
                         gpui::MenuItem::action("Show Foxhole", ShowFoxhole),

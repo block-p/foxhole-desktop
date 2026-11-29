@@ -32,10 +32,9 @@ pub fn available() -> Option<(String, String)> {
         .as_array()?
         .iter()
         .filter(|entry| {
-            entry["tag_name"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with("desktop-build-"))
-                && entry["draft"].as_bool() == Some(false)
+            entry["draft"].as_bool() == Some(false)
+                && (entry["tag_name"].as_str().is_some_and(|tag| tag.starts_with("desktop-build-"))
+                    || entry["prerelease"].as_bool() == Some(false))
         })
         .filter_map(|entry| {
             let asset_version = entry["assets"]
@@ -51,7 +50,7 @@ pub fn available() -> Option<(String, String)> {
             let tag = entry["tag_name"].as_str()?;
             if !tag
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
             {
                 return None;
             }

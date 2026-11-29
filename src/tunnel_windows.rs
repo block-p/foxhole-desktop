@@ -82,8 +82,8 @@ impl Tunnel {
 
         let mut reader = BufReader::new(control.try_clone().map_err(|e| e.to_string())?);
         let mut response = String::new();
-        read_limited_line(&mut reader, &mut response).map_err(|_| {
-            "Windows system tunnel did not respond. Check the administrator prompt.".to_owned()
+        read_limited_line(&mut reader, &mut response).map_err(|error| {
+            format!("Windows system tunnel did not respond: {error}. Check the administrator prompt.")
         })?;
         let response = response.trim();
         let name = response
@@ -258,7 +258,7 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             );
         }
     }
-    if local.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+    if !local.ip().is_loopback()
         || local.port() == 0
         || !upstream.is_ipv4()
         || upstream.port() == 0
@@ -406,7 +406,9 @@ fn remove_ipv6_default_route(adapter: &str) -> Result<(), String> {
 }
 
 fn run_powershell(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
     let output = Command::new("powershell.exe")
+        .creation_flags(0x08000000)
         .args([
             "-NoProfile",
             "-NonInteractive",
