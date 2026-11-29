@@ -12,7 +12,7 @@ arch="$(dpkg --print-architecture)"
 stage="$(mktemp -d "$workspace/work/foxhole-deb.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
-install -D -m 0755 "$repo/target/release/foxhole-rs" "$stage/usr/bin/foxhole-rs"
+install -D -m 0755 "$repo/target/release/foxray" "$stage/usr/bin/foxray"
 install -D -m 0644 "$repo/foxray.desktop" "$stage/usr/share/applications/foxray.desktop"
 install -D -m 0644 "$repo/foxray.svg" "$stage/usr/share/icons/hicolor/scalable/apps/foxray.svg"
 install -D -m 0644 "$repo/README.md" "$stage/usr/share/doc/foxray/README.md"

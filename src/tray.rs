@@ -21,7 +21,7 @@ pub struct Tray {
 
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
-        "foxhole-rs".into()
+        "foxray".into()
     }
     fn title(&self) -> String {
         "Foxray".into()

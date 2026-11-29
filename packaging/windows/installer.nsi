@@ -12,7 +12,7 @@ UninstPage instfiles
 
 Section "Foxray"
     SetOutPath "$INSTDIR"
-    File /oname=Foxray.exe "${__FILEDIR__}\..\..\target\release\foxhole-rs.exe"
+    File /oname=Foxray.exe "${__FILEDIR__}\..\..\target\release\foxray.exe"
     File /oname=foxray.ico "${__FILEDIR__}\foxray.ico"
     CreateDirectory "$SMPROGRAMS\Foxray"
     CreateShortcut "$SMPROGRAMS\Foxray\Foxray.lnk" "$INSTDIR\Foxray.exe" "" "$INSTDIR\foxray.ico"

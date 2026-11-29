@@ -1,5 +1,5 @@
 [package]
-name = "foxhole-rs"
+name = "foxray"
 version = "0.1.2"
 edition = "2024"
 description = "Foxray Rust and GPUI desktop VPN client"

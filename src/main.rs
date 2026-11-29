@@ -2653,7 +2653,7 @@ fn show_window(app: gpui::Entity<FoxholeApp>, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            app_id: Some("foxhole-rs".into()),
+            app_id: Some("foxray".into()),
             window_min_size: Some(size(px(700.), px(640.))),
             ..Default::default()
         },
