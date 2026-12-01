@@ -82,8 +82,13 @@ impl Tunnel {
 
         let mut reader = BufReader::new(control.try_clone().map_err(|e| e.to_string())?);
         let mut response = String::new();
-        read_limited_line(&mut reader, &mut response).map_err(|_| {
-            "Windows system tunnel did not respond. Check the administrator prompt.".to_owned()
+        read_limited_line(&mut reader, &mut response).map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                "Windows system tunnel did not finish starting in time. Check the administrator prompt and try again.".to_owned()
+            }
+            _ => {
+                "Windows system tunnel stopped before it became ready. Approve the administrator prompt and try again.".to_owned()
+            }
         })?;
         let response = response.trim();
         let name = response
@@ -280,7 +285,12 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
         );
     }
 
-    let result = run_helper(&mut control, local, bypass);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_helper(&mut control, local, bypass)
+    }))
+    .unwrap_or_else(|_| {
+        Err("Windows tunnel helper stopped unexpectedly while configuring the adapter.".into())
+    });
     if let Err(error) = &result {
         let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
         let _ = control.flush();
@@ -341,13 +351,15 @@ fn run_helper(
         args.setup = false;
         args.bypass.clear();
 
+        // A previous helper can leave its default route behind when the process is
+        // killed; route add below would then fail with "object already exists".
+        clear_stale_default_route();
         let state = tproxy_config::tproxy_setup(&routes)
             .await
             .map_err(|error| format!("Could not configure Windows routes and DNS: {error}"))?;
-        if let Err(error) = add_ipv6_default_route(&tun_name) {
-            let _ = tproxy_config::tproxy_remove(Some(state)).await;
-            return Err(error);
-        }
+        // IPv6 is an optional path. Many Windows systems have it disabled or unbound,
+        // and a failure here must not take down an otherwise working IPv4 tunnel.
+        let _ = configure_ipv6(&tun_name);
 
         control
             .set_read_timeout(None)
@@ -373,11 +385,10 @@ fn run_helper(
                 proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
             }
         };
-        let ipv6_cleanup = remove_ipv6_default_route(&tun_name);
+        let _ = remove_ipv6_default_route(&tun_name);
         let route_cleanup = tproxy_config::tproxy_remove(Some(state)).await.map_err(|error| error.to_string());
         let _ = std::fs::remove_file(&dll_path);
         result?;
-        ipv6_cleanup?;
         route_cleanup?;
         let _ = writeln!(control, "STOPPED");
         let _ = control.flush();
@@ -385,14 +396,32 @@ fn run_helper(
     })
 }
 
-fn add_ipv6_default_route(adapter: &str) -> Result<(), String> {
+fn clear_stale_default_route() {
+    use std::os::windows::process::CommandExt;
+    let gateway = TUN_GATEWAY.to_string();
+    let _ = Command::new("route")
+        .creation_flags(0x08000000)
+        .args(["delete", "0.0.0.0", "mask", "0.0.0.0", gateway.as_str()])
+        .output();
+}
+
+fn configure_ipv6(adapter: &str) -> Result<(), String> {
     let alias = powershell_quote(adapter);
     let script = format!(
-        "$ErrorActionPreference='Stop'; $a=Get-NetAdapter -Name '{alias}' -ErrorAction Stop | Select-Object -First 1; Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -InterfaceMetric 1 -ErrorAction Stop; New-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $a.ifIndex -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null; $r=Get-NetRoute -DestinationPrefix '::/0' -AddressFamily IPv6 | Sort-Object {{ $_.RouteMetric + $_.InterfaceMetric }} | Select-Object -First 1; if ($r.InterfaceIndex -ne $a.ifIndex) {{ throw 'IPv6 default route did not select the tunnel adapter.' }}"
+        r#"$ErrorActionPreference='Stop'
+try {{
+  $a = Get-NetAdapter -Name '{alias}' -ErrorAction Stop | Select-Object -First 1
+  $v6 = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {{ $_.IPAddress -ne '::1' -and $_.IPAddress -notlike 'fe80*' }})
+  if ($v6.Count -eq 0) {{ exit 0 }}
+  Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -InterfaceMetric 1 -ErrorAction Stop
+  New-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $a.ifIndex -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+  $r = Get-NetRoute -DestinationPrefix '::/0' -AddressFamily IPv6 -ErrorAction Stop | Sort-Object {{ $_.RouteMetric + $_.InterfaceMetric }} | Select-Object -First 1
+  if ($r.InterfaceIndex -ne $a.ifIndex) {{ throw 'IPv6 default route did not select the tunnel adapter.' }}
+}} catch {{
+  exit 0
+}}"#
     );
-    run_powershell(&script)
-        .map(|_| ())
-        .map_err(|error| format!("Could not route IPv6 through Wintun: {error}"))
+    run_powershell(&script).map(|_| ())
 }
 
 fn remove_ipv6_default_route(adapter: &str) -> Result<(), String> {
