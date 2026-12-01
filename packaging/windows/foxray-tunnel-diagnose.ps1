@@ -1,59 +1,57 @@
 # Foxray Windows tunnel diagnostic.
-# Run this on the affected Windows machine. It requests administrator rights,
-# starts the real Foxray tunnel helper, and writes a log to the Desktop.
-# It does not sign in, change VPN settings, or send any data anywhere.
+# Run in an administrator PowerShell:
+#   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+#   (New-Object Net.WebClient).DownloadString('https://raw.githubusercontent.com/block-p/foxray-desktop/main/packaging/windows/foxray-tunnel-diagnose.ps1') | iex
+# It writes C:\foxray-diag.txt and opens it in Notepad at the end.
 
 $ErrorActionPreference = 'Continue'
+$log = 'C:\foxray-diag.txt'
+Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
 
+function Say($message) {
+    $line = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $message
+    Write-Host $line
+    Add-Content -LiteralPath $log -Value $line -Encoding UTF8
+}
+
+function SayTable($title, $items) {
+    Say $title
+    if ($null -eq $items) {
+        Say "  (none)"
+        return
+    }
+    $text = ($items | Format-Table -AutoSize | Out-String -Width 4096).TrimEnd()
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        Say "  (none)"
+    } else {
+        foreach ($line in ($text -split "`r?`n")) {
+            Say "  $line"
+        }
+    }
+}
+
+Say "Foxray Windows tunnel diagnostic"
+Say "Computer: $env:COMPUTERNAME"
+Say "User: $env:USERNAME"
+Say "Windows: $([Environment]::OSVersion.VersionString)"
+Say "PowerShell: $($PSVersionTable.PSVersion)"
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Host "Requesting administrator rights..."
-    Start-Process powershell -Verb RunAs -ArgumentList @(
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-File', ('"' + $PSCommandPath + '"')
-    )
-    exit
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Say "Administrator: $isAdmin"
+if (-not $isAdmin) {
+    Say "This test must run in an administrator PowerShell."
+    Say "Open Terminal (Admin) or Windows PowerShell (Admin), then run the command again."
+    Start-Process notepad.exe -ArgumentList $log
+    Read-Host "Press Enter to close"
+    exit 1
 }
 
-$desktop = [Environment]::GetFolderPath('Desktop')
-$log = Join-Path $desktop 'foxray-tunnel-diagnose.txt'
-Start-Transcript -Path $log -Force | Out-Null
+SayTable "Adapters" (Get-NetAdapter | Select-Object Name, InterfaceIndex, Status, InterfaceDescription, LinkSpeed)
+SayTable "IPv6 addresses" (Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, InterfaceIndex, IPAddress, PrefixOrigin)
+SayTable "IPv4 default routes" (Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric)
+SayTable "DNS servers" (Get-DnsClientServerAddress -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, AddressFamily, ServerAddresses)
 
-function Section($name) {
-    Write-Host ""
-    Write-Host "===== $name ====="
-}
-
-Section "System"
-Write-Host "Date: $(Get-Date -Format o)"
-Write-Host "Computer: $env:COMPUTERNAME"
-Write-Host "User: $env:USERNAME"
-Write-Host "Admin: $($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
-Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
-try {
-    Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture | Format-List
-} catch {
-    Write-Host "Get-ComputerInfo failed: $($_.Exception.Message)"
-}
-
-Section "Adapters"
-Get-NetAdapter | Format-Table Name, InterfaceIndex, Status, InterfaceDescription, LinkSpeed -AutoSize
-
-Section "IPv6 addresses"
-Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
-    Format-Table InterfaceAlias, InterfaceIndex, IPAddress, PrefixOrigin -AutoSize
-
-Section "IPv4 default routes"
-Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-    Format-Table InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric -AutoSize
-
-Section "DNS servers"
-Get-DnsClientServerAddress -ErrorAction SilentlyContinue |
-    Format-Table InterfaceAlias, AddressFamily, ServerAddresses -AutoSize
-
-Section "Installed Foxray"
 $exe = $null
 $candidates = @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Foxray\Foxray.exe'),
@@ -62,7 +60,7 @@ $candidates = @(
     (Join-Path ${env:ProgramFiles(x86)} 'Foxray\Foxray.exe')
 )
 foreach ($candidate in $candidates) {
-    if ($candidate -and (Test-Path $candidate)) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) {
         $exe = $candidate
         break
     }
@@ -71,30 +69,29 @@ if (-not $exe) {
     $running = Get-Process Foxray -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($running -and $running.Path) { $exe = $running.Path }
 }
-Write-Host "Foxray exe: $exe"
+Say "Foxray exe: $exe"
 if ($exe) {
-    $info = (Get-Item $exe).VersionInfo
-    Write-Host "File version: $($info.FileVersion)"
-    Write-Host "Product version: $($info.ProductVersion)"
-    Write-Host "Last write: $((Get-Item $exe).LastWriteTime)"
+    $file = Get-Item -LiteralPath $exe
+    Say "File version: $($file.VersionInfo.FileVersion)"
+    Say "Product version: $($file.VersionInfo.ProductVersion)"
+    Say "Last write: $($file.LastWriteTime)"
 }
 $runningPaths = @(Get-Process Foxray -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
-Write-Host "Running Foxray processes: $($runningPaths -join ', ')"
+Say "Running Foxray processes: $($runningPaths -join ', ')"
 
 if (-not $exe) {
-    Write-Host "Foxray executable was not found. Install it and run this script again."
-    Stop-Transcript | Out-Null
+    Say "Foxray executable was not found. Install it first, then run this test again."
+    Start-Process notepad.exe -ArgumentList $log
     Read-Host "Press Enter to close"
     exit 1
 }
 
-Section "Tunnel helper test"
+Say "Starting the real tunnel helper..."
 $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
 $token = -join (1..32 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
-Write-Host "Control port: $port"
-Write-Host "Token: $token"
+Say "Control port: $port"
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $exe
@@ -111,10 +108,10 @@ $stderrTask = $process.StandardError.ReadToEndAsync()
 
 $accept = $listener.AcceptTcpClientAsync()
 if (-not $accept.Wait(90000)) {
-    Write-Host "Helper did not connect within 90 seconds."
+    Say "Helper did not connect within 90 seconds."
     try { $process.Kill() } catch {}
     $listener.Stop()
-    Stop-Transcript | Out-Null
+    Start-Process notepad.exe -ArgumentList $log
     Read-Host "Press Enter to close"
     exit 1
 }
@@ -127,70 +124,53 @@ $writer = New-Object System.IO.StreamWriter($stream)
 $writer.AutoFlush = $true
 
 $supplied = $reader.ReadLine()
-Write-Host "Token match: $($supplied -eq $token)"
-
-$payload = '{"local":"127.0.0.1:1080","upstream":"1.1.1.1:443","bypass":["1.1.1.1/32"]}'
-Write-Host "Sending tunnel request..."
-$writer.WriteLine($payload)
+Say "Token match: $($supplied -eq $token)"
+$writer.WriteLine('{"local":"127.0.0.1:1080","upstream":"1.1.1.1:443","bypass":["1.1.1.1/32"]}')
 
 $response = $null
 try {
     $response = $reader.ReadLine()
 } catch {
-    Write-Host "Reading the helper response failed: $($_.Exception.Message)"
+    Say "Reading the helper response failed: $($_.Exception.Message)"
 }
 $watch.Stop()
-Write-Host "Helper response after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) seconds: $response"
+Say "Helper response after $([math]::Round($watch.Elapsed.TotalSeconds, 1)) seconds: $response"
 
-Section "Routes while the tunnel is up"
-try {
-    Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-        Format-Table InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric -AutoSize
-    Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue |
-        Format-Table InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric -AutoSize
-    if ($response -like 'READY *') {
-        $name = $response.Substring(6)
-        Get-DnsClientServerAddress -InterfaceAlias $name -ErrorAction SilentlyContinue |
-            Format-Table InterfaceAlias, AddressFamily, ServerAddresses -AutoSize
-    }
-} catch {
-    Write-Host "Route inspection failed: $($_.Exception.Message)"
+SayTable "IPv4 default routes while the tunnel is up" (Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric)
+SayTable "IPv6 default routes while the tunnel is up" (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric)
+if ($response -like 'READY *') {
+    $name = $response.Substring(6)
+    SayTable "Tunnel adapter DNS" (Get-DnsClientServerAddress -InterfaceAlias $name -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, AddressFamily, ServerAddresses)
 }
 
-Write-Host "Closing the control connection so the helper cleans up..."
+Say "Closing the control connection so the helper cleans up..."
 try { $client.Close() } catch {}
 $listener.Stop()
 
 if (-not $process.WaitForExit(60000)) {
-    Write-Host "Helper did not exit within 60 seconds; killing it."
+    Say "Helper did not exit within 60 seconds; killing it."
     try { $process.Kill() } catch {}
 }
 $process.WaitForExit()
-Write-Host "Helper exit code: $($process.ExitCode)"
-Write-Host "Helper stdout: $($stdoutTask.Result)"
-Write-Host "Helper stderr: $($stderrTask.Result)"
+Say "Helper exit code: $($process.ExitCode)"
+Say "Helper stdout: $($stdoutTask.Result)"
+Say "Helper stderr: $($stderrTask.Result)"
 
 Start-Sleep -Seconds 2
-Section "Routes after helper exit"
-Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-    Format-Table InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric -AutoSize
-Get-NetAdapter | Format-Table Name, InterfaceIndex, Status, InterfaceDescription -AutoSize
+SayTable "IPv4 default routes after helper exit" (Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object InterfaceAlias, InterfaceIndex, NextHop, RouteMetric, InterfaceMetric)
+SayTable "Adapters after helper exit" (Get-NetAdapter | Select-Object Name, InterfaceIndex, Status, InterfaceDescription)
+SayTable "Firewall profiles" (Get-NetFirewallProfile -ErrorAction SilentlyContinue | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction)
 
-Section "Firewall profiles"
-Get-NetFirewallProfile -ErrorAction SilentlyContinue |
-    Format-Table Name, Enabled, DefaultInboundAction, DefaultOutboundAction -AutoSize
-
-Section "Result"
 if ($response -like 'READY *') {
-    Write-Host "The Windows tunnel helper started successfully. If the app still fails, the failure is after this point (public IP check, UAC, or the app installer)."
+    Say "RESULT: the tunnel helper started successfully."
+    Say "If the app still fails, the failure is after this point (UAC, public IP check, or installer)."
 } elseif ($response -like 'ERROR *') {
-    Write-Host "The helper reported this error:"
-    Write-Host $response.Substring(6)
+    Say "RESULT: the helper reported an error:"
+    Say $response.Substring(6)
 } else {
-    Write-Host "The helper did not become ready. Response: $response"
+    Say "RESULT: the helper did not become ready. Response: $response"
 }
-Write-Host ""
-Write-Host "Log file: $log"
 
-Stop-Transcript | Out-Null
+Say "Log file: $log"
+Start-Process notepad.exe -ArgumentList $log
 Read-Host "Press Enter to close"
