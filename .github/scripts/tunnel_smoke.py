@@ -150,7 +150,16 @@ def main():
     }
     conn.sendall((json.dumps(payload) + "\n").encode())
 
-    line = stream.readline().decode("utf-8", "replace").strip()
+    line = ""
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        line = stream.readline().decode("utf-8", "replace").strip()
+        if not line:
+            break
+        print(f"helper: {line}", flush=True)
+        if line.startswith("STATUS "):
+            continue
+        break
     print(f"helper response: {line}", flush=True)
     RESULT["response"] = line
     RESULT["ready"] = line.startswith("READY ")

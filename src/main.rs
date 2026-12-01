@@ -13,6 +13,7 @@ mod flags;
 mod guardian;
 mod http;
 mod icons;
+mod logfile;
 mod network;
 mod proxy;
 mod routing;
@@ -801,6 +802,7 @@ impl FoxholeApp {
                         this.update_tray_connection();
                     }
                     Err(error) => {
+                        logfile::note_error("connection failed", &error);
                         this.connection_error = Some(error.into());
                         this.refresh_ip(cx);
                     }
@@ -2739,6 +2741,10 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--tun-helper-ipc") {
         let _ = tunnel::helper(std::env::args().skip(2).collect());
         return;
+    }
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--tunnel-diagnose") {
+        std::process::exit(tunnel::diagnose());
     }
     let application = application();
     #[cfg(target_os = "macos")]
