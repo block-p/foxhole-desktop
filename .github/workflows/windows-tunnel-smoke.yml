@@ -1,0 +1,69 @@
+name: Windows tunnel smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipv6:
+        description: Keep IPv6 enabled on the active adapter
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the released Windows build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          gh release download v0.1.4 -R block-p/foxray-desktop `
+            -p 'foxray-windows-x86_64-v0.1.4.exe' -D smoke
+          Get-ChildItem smoke | Format-Table Name,Length
+
+      - name: Show initial network state
+        shell: pwsh
+        run: |
+          Get-NetAdapter | Format-Table Name,InterfaceIndex,Status,InterfaceDescription
+          Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+            Format-Table InterfaceAlias,IPAddress,PrefixOrigin
+          route print -4
+
+      - name: Disable IPv6 on the active adapter
+        if: ${{ !inputs.ipv6 }}
+        shell: pwsh
+        run: |
+          $adapter = Get-NetAdapter |
+            Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Wintun' } |
+            Select-Object -First 1
+          Write-Host "active adapter: $($adapter.Name)"
+          Disable-NetAdapterBinding -Name $adapter.Name -ComponentID ms_tcpip6 -Confirm:$false
+          Start-Sleep -Seconds 3
+          Write-Host "IPv6 addresses now:"
+          Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+            Format-Table InterfaceAlias,IPAddress,PrefixOrigin
+
+      - name: Run the tunnel helper against a mock control server
+        shell: pwsh
+        run: python .github/scripts/tunnel_smoke.py smoke/foxray-windows-x86_64-v0.1.4.exe
+
+      - name: Restore IPv6 and routes
+        if: always()
+        shell: pwsh
+        run: |
+          Get-NetAdapter | ForEach-Object {
+            Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 `
+              -Confirm:$false -ErrorAction SilentlyContinue
+          }
+          route delete 0.0.0.0 mask 0.0.0.0 172.31.255.1 2>$null
+          ipconfig /flushdns
+          Get-DnsClientServerAddress -ErrorAction SilentlyContinue |
+            Format-Table InterfaceAlias,AddressFamily,ServerAddresses
