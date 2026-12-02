@@ -21,6 +21,11 @@ type HmacSha256 = Hmac<Sha256>;
 pub const SESSION_INVALID: &str = "Mozilla sign-in session is invalid. Sign in to Firefox again.";
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn is_invalid_session(status: u16, document: &Value) -> bool {
+    status == 401 && document["errno"].as_u64() == Some(110)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const API_HOST: &str = "api.accounts.firefox.com";
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const API_URL: &str = "https://api.accounts.firefox.com/v1/oauth/token";
@@ -96,7 +101,7 @@ pub fn request_vpn_token(account: &FirefoxAccount) -> Result<crate::guardian::Pa
         let status = response.status;
         let document: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
-            if status == 401 && document["errno"].as_u64() == Some(110) {
+            if is_invalid_session(status, &document) {
                 return Err(SESSION_INVALID.into());
             }
             let message = document
@@ -111,6 +116,19 @@ pub fn request_vpn_token(account: &FirefoxAccount) -> Result<crate::guardian::Pa
             .ok_or("Mozilla replied without a VPN access token.")?;
         let access_token = Zeroizing::new(access_token.to_owned());
         crate::guardian::fetch_pass(&access_token)
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod session_error_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_session_rejection_requires_sign_in() {
+        assert!(is_invalid_session(401, &json!({"errno": 110})));
+        assert!(!is_invalid_session(401, &json!({"errno": 111})));
+        assert!(!is_invalid_session(403, &json!({"errno": 110})));
+        assert!(!is_invalid_session(503, &Value::Null));
     }
 }
 
