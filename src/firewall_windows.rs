@@ -559,50 +559,41 @@ fn cleanup_static_policy_objects(engine: HANDLE) -> Result<(), String> {
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0,
         FwpmFilterEnum0, FwpmProviderDeleteByKey0, FwpmSubLayerDeleteByKey0,
-        FWP_FILTER_ENUM_FULLY_CONTAINED, FWPM_FILTER_ENUM_TEMPLATE0,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
     };
-    let mut provider = provider_key();
-    for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] {
-        let template = FWPM_FILTER_ENUM_TEMPLATE0 {
-            providerKey: &mut provider,
-            layerKey: layer,
-            enumType: FWP_FILTER_ENUM_FULLY_CONTAINED,
-            ..Default::default()
-        };
-        let mut enumerator = ptr::null_mut();
-        check(unsafe { FwpmFilterCreateEnumHandle0(engine, &template, &mut enumerator) }, "Enumerating Foxray firewall rules")?;
-        loop {
-            let mut filters = ptr::null_mut();
-            let mut count = 0u32;
-            let status = unsafe { FwpmFilterEnum0(engine, enumerator, 64, &mut filters, &mut count) };
-            if status != 0 {
-                unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
-                return Err(format!("Enumerating Foxray firewall rules: {}", std::io::Error::from_raw_os_error(status as i32)));
-            }
-            let entries = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(filters, count as usize) } };
-            let mut failure = None;
-            for entry in entries {
-                let key = unsafe { (**entry).filterKey };
-                let status = unsafe { FwpmFilterDeleteByKey0(engine, &key) };
-                if status != 0 && status != 0x8032_0003 {
-                    failure = Some(format!("Removing Foxray firewall rule: {}", std::io::Error::from_raw_os_error(status as i32)));
-                    break;
-                }
-            }
-            if !filters.is_null() {
-                unsafe { FwpmFreeMemory0((&mut filters as *mut *mut *mut FWPM_FILTER0).cast()) };
-            }
-            if let Some(error) = failure {
-                unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
-                return Err(error);
-            }
-            if count == 0 { break; }
+    let provider = provider_key();
+    let mut enumerator = ptr::null_mut();
+    check(unsafe { FwpmFilterCreateEnumHandle0(engine, ptr::null(), &mut enumerator) }, "Enumerating firewall rules")?;
+    loop {
+        let mut filters = ptr::null_mut();
+        let mut count = 0u32;
+        let status = unsafe { FwpmFilterEnum0(engine, enumerator, 64, &mut filters, &mut count) };
+        if status != 0 {
+            unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
+            return Err(format!("Enumerating firewall rules: {}", std::io::Error::from_raw_os_error(status as i32)));
         }
-        unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
+        let entries = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(filters, count as usize) } };
+        let mut failure = None;
+        for entry in entries {
+            let filter = unsafe { &**entry };
+            if filter.providerKey.is_null() || unsafe { *filter.providerKey } != provider {
+                continue;
+            }
+            let status = unsafe { FwpmFilterDeleteByKey0(engine, &filter.filterKey) };
+            if status != 0 && status != 0x8032_0003 {
+                failure = Some(format!("Removing Foxray firewall rule: {}", std::io::Error::from_raw_os_error(status as i32)));
+                break;
+            }
+        }
+        if !filters.is_null() {
+            unsafe { FwpmFreeMemory0((&mut filters as *mut *mut *mut FWPM_FILTER0).cast()) };
+        }
+        if let Some(error) = failure {
+            unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
+            return Err(error);
+        }
+        if count == 0 { break; }
     }
+    unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
     let sublayer = sublayer_key();
     let status = unsafe { FwpmSubLayerDeleteByKey0(engine, &sublayer) };
     if status != 0 && status != 0x8032_0007 {
