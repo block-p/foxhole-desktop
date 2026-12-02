@@ -593,7 +593,7 @@ impl Drop for Routes {
     }
 }
 
-pub fn verify(name: &str) -> Result<(), String> {
+pub fn interface_index(name: &str) -> Result<u32, String> {
     let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let mut luid = NET_LUID_LH::default();
     status(
@@ -605,6 +605,11 @@ pub fn verify(name: &str) -> Result<(), String> {
         unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) },
         "Finding the Wintun interface index",
     )?;
+    Ok(index)
+}
+
+pub fn verify(name: &str) -> Result<(), String> {
+    let index = interface_index(name)?;
     for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
         let route = best(ip.parse().unwrap())?;
         if route.InterfaceIndex != index {

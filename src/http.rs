@@ -4,6 +4,20 @@ thread_local! {
     static RENEWAL_PROXY: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
     #[cfg(target_os = "windows")]
     static RENEWAL_ADDRESSES: std::cell::RefCell<Vec<(String, SocketAddr)>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(target_os = "windows")]
+    static TUNNEL_INTERFACE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "windows")]
+pub fn with_tunnel_interface<T>(index: u32, action: impl FnOnce() -> T) -> T {
+    TUNNEL_INTERFACE.with(|slot| {
+        struct Restore<'a>(&'a std::cell::Cell<Option<u32>>, Option<u32>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(slot, slot.replace(Some(index)));
+        action()
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -111,6 +125,8 @@ fn request(
     });
     #[cfg(target_os = "windows")]
     let address = address.or(renewal_address);
+    #[cfg(target_os = "windows")]
+    let tunnel_interface = TUNNEL_INTERFACE.with(|slot| slot.get());
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_owned(),
@@ -195,6 +211,22 @@ fn request(
                     #[cfg(not(target_os = "windows"))]
                     TcpStream::connect(address).await?
                 } else {
+                    #[cfg(target_os = "windows")]
+                    if let Some(interface) = tunnel_interface {
+                        use std::os::windows::io::AsRawSocket;
+                        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+                        let address = tokio::net::lookup_host((host, port)).await?
+                            .find(SocketAddr::is_ipv4)
+                            .ok_or_else(|| std::io::Error::other("No IPv4 address for tunnel verification."))?;
+                        let socket = tokio::net::TcpSocket::new_v4()?;
+                        let index = interface.to_be();
+                        let result = unsafe { setsockopt(socket.as_raw_socket() as usize, IPPROTO_IP, IP_UNICAST_IF, (&index as *const u32).cast(), 4) };
+                        if result != 0 { return Err(std::io::Error::last_os_error()); }
+                        socket.connect(address).await?
+                    } else {
+                        TcpStream::connect((host, port)).await?
+                    }
+                    #[cfg(not(target_os = "windows"))]
                     TcpStream::connect((host, port)).await?
                 };
 

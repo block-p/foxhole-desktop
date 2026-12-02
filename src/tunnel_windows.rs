@@ -212,7 +212,8 @@ impl Drop for Tunnel {
 
 pub fn verify_public_ip(interface: &str) -> Result<network::PublicIp, String> {
     crate::windows_routes::verify(interface)?;
-    network::public_ip(None)
+    let index = crate::windows_routes::interface_index(interface)?;
+    crate::http::with_tunnel_interface(index, || network::public_ip(None))
 }
 
 fn launch_elevated_helper(port: u16, token: &str) -> Result<(), String> {
@@ -406,10 +407,13 @@ fn run_helper(
         control
             .set_read_timeout(None)
             .map_err(|error| error.to_string())?;
-        writeln!(control, "READY {tun_name}").map_err(|error| error.to_string())?;
-        control.flush().map_err(|error| error.to_string())?;
-
         let stop = CancellationToken::new();
+        let mut proxy = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone()));
+        tokio::task::yield_now().await;
+        if proxy.is_finished() {
+            let result = proxy.await.map_err(|error| error.to_string())?;
+            return Err(format!("Tunnel packet processing could not start: {}", result.err().map_or_else(|| "stopped".to_owned(), |error| error.to_string())));
+        }
         let thread_stop = stop.clone();
         let mut reader = control.try_clone().map_err(|error| error.to_string())?;
         let (closed_tx, closed_rx) = mpsc::sync_channel(1);
@@ -419,8 +423,9 @@ fn run_helper(
             thread_stop.cancel();
             let _ = closed_tx.send(());
         });
-        let mut proxy = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone()));
         let mut closed = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); });
+        writeln!(control, "READY {tun_name}").map_err(|error| error.to_string())?;
+        control.flush().map_err(|error| error.to_string())?;
         let mut route_check = tokio::time::interval(Duration::from_secs(2));
         let mut manual_stop = false;
         let result = loop {
