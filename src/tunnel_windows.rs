@@ -169,30 +169,31 @@ impl Tunnel {
         let Some(control) = self.control.take() else {
             return Ok(());
         };
-        control
+        let response = control
             .set_nonblocking(false)
             .and_then(|_| control.set_read_timeout(Some(Duration::from_secs(30))))
-            .map_err(|error| error.to_string())?;
-        control
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|error| error.to_string())?;
-        let mut reader = BufReader::new(control);
-        let mut response = String::new();
-        read_limited_line(&mut reader, &mut response)
-            .map_err(|_| "Windows tunnel helper did not confirm route cleanup.".to_owned())?;
-        if response.starts_with("FAILED ") {
-            read_limited_line(&mut reader, &mut response)
-                .map_err(|_| "Windows tunnel helper did not confirm route cleanup.".to_owned())?;
-        }
-        if response.trim() == "STOPPED" {
-            Ok(())
-        } else {
-            Err(response
-                .strip_prefix("ERROR ")
-                .unwrap_or("Windows tunnel cleanup failed.")
-                .trim()
-                .to_owned())
-        }
+            .and_then(|_| control.shutdown(std::net::Shutdown::Write))
+            .map_err(|error| error.to_string())
+            .and_then(|_| {
+                let mut reader = BufReader::new(control);
+                let mut response = String::new();
+                read_limited_line(&mut reader, &mut response)
+                    .map_err(|_| "Windows tunnel helper did not confirm cleanup.".to_owned())?;
+                if response.starts_with("FAILED ") {
+                    read_limited_line(&mut reader, &mut response)
+                        .map_err(|_| "Windows tunnel helper did not confirm cleanup.".to_owned())?;
+                }
+                if response.trim() == "STOPPED" {
+                    Ok(())
+                } else {
+                    Err(response
+                        .strip_prefix("ERROR ")
+                        .unwrap_or("Windows tunnel cleanup failed.")
+                        .trim()
+                        .to_owned())
+                }
+            });
+        response.or_else(|error| cleanup_after_helper_exit().map_err(|cleanup| format!("{error} {cleanup}")))
     }
 
     pub fn exited(&mut self) -> bool {
@@ -337,6 +338,47 @@ fn launch_elevated_helper(port: u16, token: &str) -> Result<u32, String> {
     unsafe { CloseHandle(execute.hProcess); }
     if pid == 0 { return Err("Could not identify the Windows tunnel helper.".into()); }
     Ok(pid)
+}
+
+fn cleanup_after_helper_exit() -> Result<(), String> {
+    use std::{os::windows::ffi::OsStrExt, time::Duration};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        UI::{Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS}, WindowsAndMessaging::SW_HIDE},
+    };
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params: Vec<u16> = "--tun-helper-cleanup\0".encode_utf16().collect();
+    let mut execute = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: exe.as_ptr(),
+        lpParameters: params.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut execute) } == 0 || execute.hProcess.is_null() {
+        return Err("Windows kept Kill Switch protection active. Approve Foxray cleanup when disconnecting.".into());
+    }
+    let waited = unsafe { WaitForSingleObject(execute.hProcess, Duration::from_secs(40).as_millis() as u32) };
+    let mut exit_code = u32::MAX;
+    let got_code = unsafe { GetExitCodeProcess(execute.hProcess, &mut exit_code) };
+    unsafe { CloseHandle(execute.hProcess) };
+    if waited == WAIT_OBJECT_0 && got_code != 0 && exit_code == 0 {
+        Ok(())
+    } else {
+        Err("Could not clean the previous Windows tunnel. Kill Switch remains active.".into())
+    }
+}
+
+pub fn cleanup_helper() -> Result<(), String> {
+    let dll_path = extract_wintun()?;
+    let journal = dll_path.with_file_name("tunnel-routes-v1.json");
+    crate::windows_routes::recover_stale(&journal)?;
+    crate::firewall::KillSwitch::cleanup_stale()
 }
 
 pub fn helper(args: Vec<String>) -> Result<(), String> {
@@ -569,10 +611,11 @@ fn run_helper(
             let _ = closed.await;
         }
         let route_cleanup = routes.cleanup();
-        drop(firewall);
+        let firewall_cleanup = firewall.map(crate::firewall::KillSwitch::disable).transpose();
         let _ = std::fs::remove_file(&dll_path);
         result?;
         route_cleanup?;
+        firewall_cleanup?;
         let _ = writeln!(control, "STOPPED");
         let _ = control.flush();
         Ok(())

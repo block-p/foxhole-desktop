@@ -1107,7 +1107,7 @@ impl FoxholeApp {
                 }
                 connection.failed = true;
                 #[cfg(target_os = "windows")]
-                let message = format!("Connection failed. Firewall protection ends if the tunnel helper is stopped. Disconnect to clear the session. {error}");
+                let message = format!("Connection failed. Kill Switch blocks traffic while the tunnel helper is stopped. Disconnect to clear the session. {error}");
                 #[cfg(not(target_os = "windows"))]
                 let message = format!("Connection failed. Kill Switch keeps traffic blocked until you disconnect. {error}");
                 self.connection_error = Some(message.into());
@@ -1381,7 +1381,7 @@ impl FoxholeApp {
                 .child(if cfg!(target_os = "linux") {
                     "Kill Switch works in Tunnel mode on Linux. Explicit bypass rules still apply."
                 } else if cfg!(target_os = "windows") {
-                    "Kill Switch blocks traffic while the tunnel helper runs. Forced termination removes protection. Explicit bypass rules still apply."
+                    "Kill Switch keeps traffic blocked if the tunnel helper stops. Disconnect to clear stale protection; explicit bypass rules still apply."
                 } else {
                     "A system Kill Switch is unavailable in this desktop build."
                 }))
@@ -2850,6 +2850,14 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--tun-helper") {
         if let Err(error) = tunnel::helper(std::env::args().skip(2).collect()) {
             println!("ERROR {error}");
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-helper-cleanup") {
+        if let Err(error) = tunnel::cleanup_helper() {
             eprintln!("{error}");
             std::process::exit(1);
         }

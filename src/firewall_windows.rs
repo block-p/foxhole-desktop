@@ -24,6 +24,8 @@ fn check(code: u32, context: &str) -> Result<(), String> {
 
 pub struct KillSwitch {
     engine: HANDLE,
+    block_all: bool,
+    active: bool,
 }
 impl KillSwitch {
     pub fn install(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr]) -> Result<Self, String> {
@@ -35,10 +37,7 @@ impl KillSwitch {
     }
 
     fn install_policy(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool) -> Result<Self, String> {
-        let session = FWPM_SESSION0 {
-            flags: FWPM_SESSION_FLAG_DYNAMIC,
-            ..Default::default()
-        };
+        let session = FWPM_SESSION0 { flags: if block_all { 0 } else { FWPM_SESSION_FLAG_DYNAMIC }, ..Default::default() };
         let mut engine = ptr::null_mut();
         check(
             unsafe {
@@ -52,7 +51,7 @@ impl KillSwitch {
             },
             "Opening the Windows firewall",
         )?;
-        let guard = Self { engine };
+        let mut guard = Self { engine, block_all, active: false };
         check(
             unsafe { FwpmTransactionBegin0(engine, 0) },
             "Starting a firewall transaction",
@@ -68,21 +67,33 @@ impl KillSwitch {
             unsafe { FwpmTransactionCommit0(engine) },
             "Activating the Windows VPN firewall policy",
         )?;
+        guard.active = true;
         Ok(guard)
     }
 
     fn configure(&self, interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool) -> Result<(), String> {
-        let sublayer_key = GUID::from_u128(rand::random::<u128>());
+        if block_all {
+            cleanup_static_policy_objects(self.engine)?;
+        }
+        let provider_key = provider_key();
+        let sublayer_key = if block_all { sublayer_key() } else { GUID::from_u128(rand::random::<u128>()) };
         let mut name: Vec<u16> = "Foxray VPN Kill Switch"
             .encode_utf16()
             .chain(Some(0))
             .collect();
         let mut sublayer = FWPM_SUBLAYER0 {
             subLayerKey: sublayer_key,
+            providerKey: if block_all { &provider_key as *const _ as *mut _ } else { ptr::null_mut() },
             weight: u16::MAX,
             ..Default::default()
         };
         sublayer.displayData.name = name.as_mut_ptr();
+        if block_all {
+            let mut provider_name: Vec<u16> = "Foxray VPN Kill Switch".encode_utf16().chain(Some(0)).collect();
+            let mut provider = FWPM_PROVIDER0 { providerKey: provider_key, ..Default::default() };
+            provider.displayData.name = provider_name.as_mut_ptr();
+            check(unsafe { FwpmProviderAdd0(self.engine, &provider, ptr::null_mut()) }, "Creating the firewall provider")?;
+        }
         check(
             unsafe { FwpmSubLayerAdd0(self.engine, &sublayer, ptr::null_mut()) },
             "Creating the firewall policy",
@@ -455,6 +466,7 @@ impl KillSwitch {
         action: FWP_ACTION_TYPE,
         conditions: &mut [FWPM_FILTER_CONDITION0],
     ) -> Result<(), String> {
+        let provider = provider_key();
         let mut name: Vec<u16> = "Foxray VPN Kill Switch"
             .encode_utf16()
             .chain(Some(0))
@@ -462,6 +474,7 @@ impl KillSwitch {
         let mut filter = FWPM_FILTER0 {
             layerKey: layer,
             subLayerKey: sublayer,
+            providerKey: if self.block_all { &provider as *const _ as *mut _ } else { ptr::null_mut() },
             weight: FWP_VALUE0 {
                 r#type: FWP_UINT8,
                 Anonymous: FWP_VALUE0_0 { uint8: weight },
@@ -487,10 +500,119 @@ impl KillSwitch {
 }
 impl Drop for KillSwitch {
     fn drop(&mut self) {
+        if self.block_all && self.active && !self.engine.is_null() {
+            let _ = cleanup_static_policy_with_engine(self.engine);
+        }
         unsafe {
-            FwpmEngineClose0(self.engine);
+            if !self.engine.is_null() {
+                FwpmEngineClose0(self.engine);
+                self.engine = ptr::null_mut();
+            }
         }
     }
+}
+
+impl KillSwitch {
+    pub fn disable(mut self) -> Result<(), String> {
+        let result = if self.block_all && self.active {
+            cleanup_static_policy_with_engine(self.engine)
+        } else {
+            Ok(())
+        };
+        self.active = false;
+        unsafe {
+            FwpmEngineClose0(self.engine);
+            self.engine = ptr::null_mut();
+        }
+        result
+    }
+}
+
+fn provider_key() -> GUID {
+    GUID::from_u128(0x70e2d685_7bd8_4bc1_9751_54a4f271f4ad)
+}
+
+fn sublayer_key() -> GUID {
+    GUID::from_u128(0xf0263a22_5f68_4e53_9bef_9ce66894c93b)
+}
+
+pub fn cleanup_stale() -> Result<(), String> {
+    let session = FWPM_SESSION0::default();
+    let mut engine = ptr::null_mut();
+    check(unsafe { FwpmEngineOpen0(ptr::null(), RPC_C_AUTHN_WINNT, ptr::null(), &session, &mut engine) },
+        "Opening Windows firewall for stale Kill Switch cleanup")?;
+    let result = cleanup_static_policy_with_engine(engine);
+    unsafe { FwpmEngineClose0(engine) };
+    result
+}
+
+fn cleanup_static_policy_with_engine(engine: HANDLE) -> Result<(), String> {
+    check(unsafe { FwpmTransactionBegin0(engine, 0) }, "Starting Kill Switch cleanup")?;
+    if let Err(error) = cleanup_static_policy_objects(engine) {
+        unsafe { FwpmTransactionAbort0(engine) };
+        return Err(error);
+    }
+    check(unsafe { FwpmTransactionCommit0(engine) }, "Committing Kill Switch cleanup")
+}
+
+fn cleanup_static_policy_objects(engine: HANDLE) -> Result<(), String> {
+    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0,
+        FwpmFilterEnum0, FwpmProviderDeleteByKey0, FwpmSubLayerDeleteByKey0,
+        FWP_FILTER_ENUM_FULLY_CONTAINED, FWPM_FILTER_ENUM_TEMPLATE0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    };
+    let mut provider = provider_key();
+    for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] {
+        let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+            providerKey: &mut provider,
+            layerKey: layer,
+            enumType: FWP_FILTER_ENUM_FULLY_CONTAINED,
+            ..Default::default()
+        };
+        let mut enumerator = ptr::null_mut();
+        check(unsafe { FwpmFilterCreateEnumHandle0(engine, &template, &mut enumerator) }, "Enumerating Foxray firewall rules")?;
+        loop {
+            let mut filters = ptr::null_mut();
+            let mut count = 0u32;
+            let status = unsafe { FwpmFilterEnum0(engine, enumerator, 64, &mut filters, &mut count) };
+            if status != 0 {
+                unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
+                return Err(format!("Enumerating Foxray firewall rules: {}", std::io::Error::from_raw_os_error(status as i32)));
+            }
+            let entries = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(filters, count as usize) } };
+            let mut failure = None;
+            for entry in entries {
+                let key = unsafe { (**entry).filterKey };
+                let status = unsafe { FwpmFilterDeleteByKey0(engine, &key) };
+                if status != 0 && status != 0x8032_0003 {
+                    failure = Some(format!("Removing Foxray firewall rule: {}", std::io::Error::from_raw_os_error(status as i32)));
+                    break;
+                }
+            }
+            if !filters.is_null() {
+                unsafe { FwpmFreeMemory0((&mut filters as *mut *mut *mut FWPM_FILTER0).cast()) };
+            }
+            if let Some(error) = failure {
+                unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
+                return Err(error);
+            }
+            if count == 0 { break; }
+        }
+        unsafe { FwpmFilterDestroyEnumHandle0(engine, enumerator) };
+    }
+    let sublayer = sublayer_key();
+    let status = unsafe { FwpmSubLayerDeleteByKey0(engine, &sublayer) };
+    if status != 0 && status != 0x8032_0007 {
+        return Err(format!("Removing Foxray firewall sublayer: {}", std::io::Error::from_raw_os_error(status as i32)));
+    }
+    let status = unsafe { FwpmProviderDeleteByKey0(engine, &provider) };
+    if status != 0 && status != 0x8032_0005 {
+        return Err(format!("Removing Foxray firewall provider: {}", std::io::Error::from_raw_os_error(status as i32)));
+    }
+    Ok(())
 }
 fn condition(
     field: GUID,
@@ -689,6 +811,12 @@ mod tests {
         );
         child.0.kill().unwrap();
         child.0.wait().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !child_can_connect(ip),
+            "Kill Switch stopped blocking after forced helper termination"
+        );
+        KillSwitch::cleanup_stale().expect("Could not clean stale Kill Switch policy");
         let mut restored = false;
         for _ in 0..5 {
             if child_can_connect(ip) {
