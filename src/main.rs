@@ -1926,6 +1926,8 @@ impl FoxholeApp {
                             .text_color(rgb(if proxy_local.is_some() { GREEN } else { MUTED }))
                             .child(if self.whole_system {
                                 "Inactive in tunnel"
+                            } else if self.proxy_ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
+                                "LAN access without authentication"
                             } else if proxy_local.is_some() {
                                 "Listening"
                             } else {

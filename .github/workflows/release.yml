@@ -68,6 +68,7 @@ jobs:
           set -euo pipefail
           cargo test --locked windows_routes::tests
           cargo test --locked http_proxy_tests
+          cargo test --locked bind_address_tests
           cargo test --locked bypass_serialization_tests
           cargo test --locked session_error_tests
           cargo test --locked system_proxy_windows::tests::restores_previous_settings_and_preserves_manual_changes -- --ignored --exact --test-threads=1 --nocapture

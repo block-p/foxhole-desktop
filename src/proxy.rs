@@ -39,9 +39,9 @@ pub const DEFAULT_LOCAL_PORT: u16 = 1080;
 pub fn local_bind(ip: &str, port: &str) -> Result<SocketAddr, String> {
     let ip = ip
         .parse::<IpAddr>()
-        .map_err(|_| "Enter a valid loopback IP address (127.x.x.x or ::1).".to_owned())?;
-    if !ip.is_loopback() {
-        return Err("Foxray only binds the local proxy to loopback addresses for safety.".into());
+        .map_err(|_| "Enter a loopback or wildcard IP address.".to_owned())?;
+    if !ip.is_loopback() && !ip.is_unspecified() {
+        return Err("Use a loopback or wildcard address (0.0.0.0 or ::).".into());
     }
     let port = port
         .parse::<u16>()
@@ -179,7 +179,7 @@ impl Proxy {
             }
             Err(last_error.unwrap_or_else(|| "No VPN server address responded.".into()))
         })?;
-        let local = listener.local_addr().map_err(|e| e.to_string())?;
+        let local = reachable_local(listener.local_addr().map_err(|e| e.to_string())?);
         let (stop, stop_rx) = oneshot::channel();
         let traffic = Arc::new(Traffic::default());
         let failure = Arc::new(RwLock::new(None));
@@ -406,6 +406,26 @@ impl Proxy {
     }
 }
 
+fn reachable_local(address: SocketAddr) -> SocketAddr {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), address.port()),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), address.port()),
+        _ => address,
+    }
+}
+
+#[cfg(test)]
+mod bind_address_tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_listeners_use_matching_loopback_for_local_clients() {
+        assert_eq!(reachable_local(local_bind("0.0.0.0", "1080").unwrap()), "127.0.0.1:1080".parse().unwrap());
+        assert_eq!(reachable_local(local_bind("::", "1080").unwrap()), "[::1]:1080".parse().unwrap());
+        assert!(local_bind("192.0.2.1", "1080").is_err());
+    }
+}
+
 fn root_certificates() -> RootCertStore {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -451,7 +471,7 @@ async fn run(
     let mut clients = JoinSet::new();
     let mut renewal = JoinSet::new();
     let mut health = JoinSet::new();
-    let local_proxy = listener.local_addr().ok();
+    let local_proxy = listener.local_addr().ok().map(reachable_local);
     let mut next_renewal = Instant::now();
     let mut next_probe = Instant::now() + Duration::from_secs(30);
     let mut retry = Duration::from_secs(2);
