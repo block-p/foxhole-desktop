@@ -7,6 +7,8 @@ mod account;
 #[cfg(target_os = "linux")]
 mod app_vpn;
 mod auth;
+#[cfg(any(target_os = "windows", test))]
+mod diagnostics;
 #[cfg(target_os = "linux")]
 mod firewall;
 #[cfg(target_os = "windows")]
@@ -866,6 +868,8 @@ impl FoxholeApp {
                         this.update_tray_connection();
                     }
                     Err(error) => {
+                        #[cfg(target_os = "windows")]
+                        diagnostics::record(&error);
                         this.connection_error = Some(error.into());
                         this.refresh_ip(cx);
                     }
@@ -1086,6 +1090,8 @@ impl FoxholeApp {
                 .then(|| "System tunnel stopped.".into())
         });
         if let Some(error) = error {
+            #[cfg(target_os = "windows")]
+            if !connection.failed { diagnostics::record(&error); }
             if connection.kill_switch {
                 if !connection.failed {
                     self.ip_request += 1;
