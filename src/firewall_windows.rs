@@ -526,6 +526,18 @@ impl KillSwitch {
         }
         result
     }
+
+    pub fn leave_policy_installed(mut self) {
+        // A static Kill Switch must keep protecting traffic if routes could not be restored.
+        // Startup cleanup will remove this provider-owned policy after route recovery.
+        self.active = false;
+        unsafe {
+            if !self.engine.is_null() {
+                FwpmEngineClose0(self.engine);
+                self.engine = ptr::null_mut();
+            }
+        }
+    }
 }
 
 fn provider_key() -> GUID {
@@ -826,6 +838,18 @@ mod tests {
         assert!(
             restored,
             "Network did not return after forced helper termination"
+        );
+        KillSwitch::install(&loopback, &[], &[])
+            .expect("Could not reinstall the firewall")
+            .leave_policy_installed();
+        assert!(
+            !child_can_connect(ip),
+            "The Kill Switch policy did not remain after its engine handle was closed"
+        );
+        cleanup_stale().expect("Could not remove the preserved Kill Switch policy");
+        assert!(
+            child_can_connect(ip),
+            "Network did not return after the preserved policy was cleaned up"
         );
     }
 }

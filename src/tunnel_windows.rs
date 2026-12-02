@@ -386,11 +386,15 @@ fn cleanup_after_helper_exit() -> Result<(), String> {
 
 pub fn cleanup_helper() -> Result<(), String> {
     let _lock = CleanupLock::acquire()?;
-    let dll_path = extract_wintun()?;
-    let journal = dll_path.with_file_name("tunnel-routes-v1.json");
+    let directory = tunnel_directory()?;
+    let journal = directory.join("tunnel-routes-v1.json");
     crate::windows_routes::recover_stale(&journal)?;
     crate::firewall::cleanup_stale()?;
-    remove_tunnel_marker(&dll_path)
+    match std::fs::remove_file(directory.join("tunnel-session-v1.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove the protected tunnel session record: {error}")),
+    }
 }
 
 pub fn cleanup_stale_session() -> Result<(), String> {
@@ -637,7 +641,12 @@ fn run_helper(
             let _ = closed.await;
         }
         let route_cleanup = routes.cleanup();
-        let firewall_cleanup = firewall.map(crate::firewall::KillSwitch::disable).transpose();
+        let firewall_cleanup = if route_cleanup.is_ok() {
+            firewall.map(crate::firewall::KillSwitch::disable).transpose()
+        } else {
+            firewall.map(crate::firewall::KillSwitch::leave_policy_installed);
+            Ok(())
+        };
         let _ = std::fs::remove_file(&dll_path);
         let marker_cleanup = if route_cleanup.is_ok() && firewall_cleanup.is_ok() {
             remove_tunnel_marker(&dll_path)

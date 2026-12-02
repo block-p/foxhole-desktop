@@ -1,0 +1,57 @@
+name: Windows tunnel validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/windows-tunnel-fix]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      FOXRAY_RELEASE_REPO: block-p/foxray-releases
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSIS
+        shell: powershell
+        run: choco install nsis --yes --no-progress
+      - name: Verify Windows proxy and route records
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked windows_routes::tests
+          cargo test --locked http_proxy_tests
+          cargo test --locked bind_address_tests
+          cargo test --locked bypass_serialization_tests
+          cargo test --locked session_error_tests
+          cargo test --locked diagnostics::tests
+          cargo test --locked system_proxy_windows::tests::restores_previous_settings_and_preserves_manual_changes -- --ignored --exact --test-threads=1 --nocapture
+          cargo test --locked tunnel::ipc_tests::cleanup_detects_an_active_tunnel_helper -- --exact --test-threads=1 --nocapture
+          cargo test --locked tunnel::ipc_tests::authenticates_both_tcp_peers -- --ignored --exact --test-threads=1 --nocapture
+          cargo test --locked windows_routes::tests::routes_clean_up_when_setup_is_dropped -- --ignored --exact --test-threads=1 --nocapture
+          cargo test --locked windows_routes::tests::routes_recover_after_forced_exit -- --ignored --exact --test-threads=1 --nocapture
+          cargo test --locked firewall::tests::firewall_blocks_and_cleans_up -- --ignored --exact --test-threads=1 --nocapture
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          cargo build --release --locked
+          cp target/release/foxray.exe "release/foxray-windows-x86_64-v$version.exe"
+          (cd packaging/windows && "/c/Program Files (x86)/NSIS/makensis.exe" installer.nsi)
+          mv release/foxray-windows-x86_64-setup.exe "release/foxray-windows-x86_64-v$version-setup.exe"
+          cp assets/wintun/LICENSE.txt release/wintun-LICENSE.txt
+          for file in release/*; do
+            (cd release && sha256sum "$(basename "$file")") > "$file.sha256"
+          done
+      - name: Smoke test the Windows tunnel data path
+        shell: pwsh
+        run: python .github/scripts/windows_tunnel_smoke.py target/release/foxray.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foxray-windows-x86_64
+          path: release/*
+          if-no-files-found: error

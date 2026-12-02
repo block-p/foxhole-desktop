@@ -2,7 +2,6 @@ name: Desktop release
 on:
   workflow_dispatch:
   push:
-    branches: [codex/windows-tunnel-fix]
     tags: ['v*.*.*']
 
 permissions:
