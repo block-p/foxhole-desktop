@@ -1,6 +1,10 @@
 use cidr::IpCidr;
 use std::{
+    fs,
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
     ptr,
 };
 use windows_sys::Win32::{
@@ -66,9 +70,10 @@ pub struct Routes {
     entries: Vec<MIB_IPFORWARD_ROW2>,
     ipv6: Option<MIB_UNICASTIPADDRESS_ROW>,
     bypass_count: usize,
+    journal: PathBuf,
 }
 impl Routes {
-    pub fn setup(name: &str, bypass: &[IpCidr]) -> Result<Self, String> {
+    pub fn setup(name: &str, bypass: &[IpCidr], journal: PathBuf) -> Result<Self, String> {
         let mut original = Vec::new();
         for network in bypass {
             let (ip, bits) = network
@@ -89,6 +94,11 @@ impl Routes {
             unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) },
             "Finding the Wintun adapter",
         )?;
+        let mut tunnel_index = 0;
+        status(
+            unsafe { ConvertInterfaceLuidToIndex(&luid, &mut tunnel_index) },
+            "Finding the Wintun interface index",
+        )?;
         let mut guid = windows_sys::core::GUID::from_u128(0);
         status(
             unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) },
@@ -98,6 +108,7 @@ impl Routes {
             entries: Vec::new(),
             ipv6: None,
             bypass_count: 0,
+            journal,
         };
         for (ip, bits, route) in original {
             // An existing route with this prefix already covers the bypass.
@@ -118,6 +129,7 @@ impl Routes {
         let mut ipv6 = MIB_UNICASTIPADDRESS_ROW::default();
         unsafe { InitializeUnicastIpAddressEntry(&mut ipv6) };
         ipv6.InterfaceLuid = luid;
+        ipv6.InterfaceIndex = tunnel_index;
         ipv6.Address = sock("fdfe:dcba:9876::1".parse().unwrap());
         ipv6.OnLinkPrefixLength = 126;
         status(
@@ -125,6 +137,7 @@ impl Routes {
             "Configuring tunnel IPv6 address",
         )?;
         result.ipv6 = Some(ipv6);
+        result.save_journal()?;
         let mut dns: Vec<u16> = "172.31.255.1".encode_utf16().chain(Some(0)).collect();
         let settings = DNS_INTERFACE_SETTINGS {
             Version: DNS_INTERFACE_SETTINGS_VERSION1,
@@ -161,6 +174,7 @@ impl Routes {
             let mut item = MIB_IPFORWARD_ROW2::default();
             unsafe { InitializeIpForwardEntry(&mut item) };
             item.InterfaceLuid = luid;
+            item.InterfaceIndex = tunnel_index;
             item.DestinationPrefix.Prefix = sock(ip);
             item.DestinationPrefix.PrefixLength = prefix;
             item.NextHop = sock(gateway);
@@ -175,12 +189,79 @@ impl Routes {
             unsafe { CreateIpForwardEntry2(&route) },
             "Adding a network route",
         )?;
-        self.entries.push(route);
+        let mut current = route;
+        if let Err(error) = status(
+            unsafe { GetIpForwardEntry2(&mut current) },
+            "Reading the installed route",
+        ) {
+            unsafe {
+                DeleteIpForwardEntry2(&route);
+            }
+            return Err(error);
+        }
+        self.entries.push(current);
+        self.save_journal()
+    }
+
+    fn save_journal(&self) -> Result<(), String> {
+        if self.entries.is_empty() && self.ipv6.is_none() {
+            return remove_journal(&self.journal);
+        }
+        let routes = self
+            .entries
+            .iter()
+            .map(route_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        let ipv6_index = self.ipv6.as_ref().map(|row| row.InterfaceIndex);
+        let ipv6_luid = self
+            .ipv6
+            .as_ref()
+            .map(|row| unsafe { row.InterfaceLuid.Value });
+        let bytes = serde_json::to_vec(&serde_json::json!({"version": 1, "routes": routes, "ipv6_index": ipv6_index, "ipv6_luid": ipv6_luid}))
+            .map_err(|error| error.to_string())?;
+        let temporary = self
+            .journal
+            .with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| format!("Could not record tunnel routes: {error}"))?;
+        if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Could not record tunnel routes: {error}"));
+        }
+        drop(file);
+        let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+        let destination: Vec<u16> = self
+            .journal
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Could not record tunnel routes: {error}"));
+        }
         Ok(())
     }
 
-    pub fn refresh_disconnected_bypasses(&mut self) {
-        let Some(default) = physical_default() else { return; };
+    pub fn refresh_disconnected_bypasses(&mut self) -> Result<(), String> {
+        let Some(default) = physical_default() else {
+            return Ok(());
+        };
         for index in 0..self.bypass_count {
             let old = self.entries[index];
             if unsafe { old.DestinationPrefix.Prefix.si_family } != AF_INET
@@ -190,7 +271,18 @@ impl Routes {
             }
             let mut candidate = MIB_IPFORWARD_ROW2::default();
             let mut source = SOCKADDR_INET::default();
-            if unsafe { GetBestRoute2(&default.InterfaceLuid, default.InterfaceIndex, ptr::null(), &old.DestinationPrefix.Prefix, 0, &mut candidate, &mut source) } != 0 {
+            if unsafe {
+                GetBestRoute2(
+                    &default.InterfaceLuid,
+                    default.InterfaceIndex,
+                    ptr::null(),
+                    &old.DestinationPrefix.Prefix,
+                    0,
+                    &mut candidate,
+                    &mut source,
+                )
+            } != 0
+            {
                 continue;
             }
             let mut replacement = MIB_IPFORWARD_ROW2::default();
@@ -200,11 +292,33 @@ impl Routes {
             replacement.NextHop = candidate.NextHop;
             replacement.DestinationPrefix = old.DestinationPrefix;
             replacement.Metric = 1;
-            if unsafe { CreateIpForwardEntry2(&replacement) } != 0 { continue; }
+            if unsafe { CreateIpForwardEntry2(&replacement) } != 0 {
+                continue;
+            }
+            if unsafe { GetIpForwardEntry2(&mut replacement) } != 0 {
+                unsafe {
+                    DeleteIpForwardEntry2(&replacement);
+                }
+                continue;
+            }
+            self.entries.push(replacement);
+            if let Err(error) = self.save_journal() {
+                self.entries.pop();
+                let removed = unsafe { DeleteIpForwardEntry2(&replacement) };
+                if !matches!(removed, 0 | 2 | 1168) {
+                    self.entries.push(replacement);
+                }
+                return Err(error);
+            }
             let removed = unsafe { DeleteIpForwardEntry2(&old) };
             self.entries[index] = replacement;
-            if !matches!(removed, 0 | 2 | 1168) { self.entries.push(old); }
+            self.entries.pop();
+            if !matches!(removed, 0 | 2 | 1168) {
+                self.entries.push(old);
+            }
+            self.save_journal()?;
         }
+        Ok(())
     }
 
     pub fn cleanup(mut self) -> Result<(), String> {
@@ -232,6 +346,9 @@ impl Routes {
                 ));
             }
         }
+        if let Err(error) = self.save_journal() {
+            errors.push(error);
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -241,6 +358,152 @@ impl Routes {
             ))
         }
     }
+}
+
+fn address(value: SOCKADDR_INET) -> Result<(IpAddr, u32), String> {
+    match unsafe { value.si_family } {
+        AF_INET => Ok((
+            IpAddr::V4(Ipv4Addr::from(unsafe {
+                value.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()
+            })),
+            0,
+        )),
+        AF_INET6 => Ok((
+            IpAddr::V6(Ipv6Addr::from(unsafe { value.Ipv6.sin6_addr.u.Byte })),
+            unsafe { value.Ipv6.Anonymous.sin6_scope_id },
+        )),
+        _ => Err("Unsupported route address family".into()),
+    }
+}
+
+fn route_record(route: &MIB_IPFORWARD_ROW2) -> Result<serde_json::Value, String> {
+    let (destination, _) = address(route.DestinationPrefix.Prefix)?;
+    let (gateway, scope) = address(route.NextHop)?;
+    Ok(
+        serde_json::json!({"interface": route.InterfaceIndex, "luid": unsafe { route.InterfaceLuid.Value }, "destination": destination.to_string(), "prefix": route.DestinationPrefix.PrefixLength, "gateway": gateway.to_string(), "scope": scope, "metric": route.Metric, "protocol": route.Protocol}),
+    )
+}
+
+fn remove_journal(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove the tunnel route record: {error}")),
+    }
+}
+
+pub fn recover_stale(path: &Path) -> Result<(), String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Could not read the previous tunnel route record: {error}"
+            ));
+        }
+    };
+    if bytes.len() > 131_072 {
+        return Err("The previous tunnel route record is too large.".into());
+    }
+    let document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "The previous tunnel route record is invalid.")?;
+    if document["version"].as_u64() != Some(1) {
+        return Err("The previous tunnel route record has an unknown version.".into());
+    }
+    let records = document["routes"]
+        .as_array()
+        .ok_or("The previous tunnel route record is invalid.")?;
+    let mut routes = Vec::new();
+    for record in records {
+        let number = |name: &str| {
+            record[name]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("Invalid recorded route")
+        };
+        let destination: IpAddr = record["destination"]
+            .as_str()
+            .ok_or("Invalid recorded route")?
+            .parse()
+            .map_err(|_| "Invalid recorded route")?;
+        let gateway: IpAddr = record["gateway"]
+            .as_str()
+            .ok_or("Invalid recorded route")?
+            .parse()
+            .map_err(|_| "Invalid recorded route")?;
+        let prefix = number("prefix")?;
+        if destination.is_ipv4() != gateway.is_ipv4()
+            || prefix > if destination.is_ipv4() { 32 } else { 128 }
+        {
+            return Err("Invalid recorded route".into());
+        }
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.InterfaceIndex = number("interface")?;
+        if row.InterfaceIndex == 0 {
+            return Err("Invalid recorded interface".into());
+        }
+        row.DestinationPrefix.Prefix = sock(destination);
+        row.DestinationPrefix.PrefixLength = prefix as u8;
+        row.NextHop = sock(gateway);
+        if gateway.is_ipv6() {
+            row.NextHop.Ipv6.Anonymous.sin6_scope_id = number("scope")?;
+        }
+        routes.push((
+            row,
+            number("metric")?,
+            record["protocol"]
+                .as_i64()
+                .ok_or("Invalid recorded route")?,
+            record["luid"].as_u64().ok_or("Invalid recorded route")?,
+        ));
+    }
+    let ipv6_index = match &document["ipv6_index"] {
+        serde_json::Value::Null => None,
+        value => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .ok_or("Invalid recorded tunnel interface")?,
+        ),
+    };
+    let ipv6_luid = match &document["ipv6_luid"] {
+        serde_json::Value::Null if ipv6_index.is_none() => None,
+        value => Some(value.as_u64().ok_or("Invalid recorded tunnel interface")?),
+    };
+    for (mut row, metric, protocol, luid) in routes {
+        let result = unsafe { GetIpForwardEntry2(&mut row) };
+        if matches!(result, 2 | 1168) {
+            continue;
+        }
+        status(result, "Reading a previous tunnel route")?;
+        if row.Metric == metric
+            && i64::from(row.Protocol) == protocol
+            && unsafe { row.InterfaceLuid.Value } == luid
+        {
+            let result = unsafe { DeleteIpForwardEntry2(&row) };
+            if !matches!(result, 0 | 2 | 1168) {
+                status(result, "Removing a previous tunnel route")?;
+            }
+        }
+    }
+    if let Some(index) = ipv6_index {
+        let mut current_luid = NET_LUID_LH::default();
+        let lookup = unsafe { ConvertInterfaceIndexToLuid(index, &mut current_luid) };
+        if lookup != 0 || Some(unsafe { current_luid.Value }) != ipv6_luid {
+            return remove_journal(path);
+        }
+        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceIndex = index;
+        row.Address = sock("fdfe:dcba:9876::1".parse().unwrap());
+        let result = unsafe { DeleteUnicastIpAddressEntry(&row) };
+        if !matches!(result, 0 | 2 | 1168) {
+            status(result, "Removing a previous tunnel address")?;
+        }
+    }
+    remove_journal(path)
 }
 
 fn interface_row(index: u32) -> Option<MIB_IPINTERFACE_ROW> {
@@ -257,39 +520,54 @@ fn interface_connected(index: u32) -> bool {
 
 fn physical_default() -> Option<MIB_IPFORWARD_ROW2> {
     let mut table = ptr::null_mut();
-    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != 0 || table.is_null() { return None; }
+    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != 0 || table.is_null() {
+        return None;
+    }
     let count = unsafe { (*table).NumEntries } as usize;
     let entries = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
     let mut chosen = None;
     let mut best_metric = u64::MAX;
     for route in entries {
-        if route.DestinationPrefix.PrefixLength != 0 { continue; }
+        if route.DestinationPrefix.PrefixLength != 0 {
+            continue;
+        }
         if let Some(interface) = interface_row(route.InterfaceIndex).filter(|row| row.Connected) {
             let metric = u64::from(route.Metric) + u64::from(interface.Metric);
-            if metric < best_metric { best_metric = metric; chosen = Some(*route); }
+            if metric < best_metric {
+                best_metric = metric;
+                chosen = Some(*route);
+            }
         }
     }
-    unsafe { FreeMibTable(table.cast()); }
+    unsafe {
+        FreeMibTable(table.cast());
+    }
     chosen
 }
 
-pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, u32)> {
+pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
     let route = best(ip).ok()?;
-    if unsafe { route.NextHop.si_family } != AF_INET { return None; }
-    Some((route.InterfaceIndex, unsafe { route.NextHop.Ipv4.sin_addr.S_un.S_addr }))
+    let gateway = match unsafe { route.NextHop.si_family } {
+        AF_INET => IpAddr::V4(Ipv4Addr::from(unsafe {
+            route.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()
+        })),
+        AF_INET6 => IpAddr::V6(Ipv6Addr::from(unsafe {
+            route.NextHop.Ipv6.sin6_addr.u.Byte
+        })),
+        _ => return None,
+    };
+    Some((route.InterfaceIndex, gateway))
 }
 impl Drop for Routes {
     fn drop(&mut self) {
-        for entry in self.entries.iter().rev() {
-            unsafe {
-                DeleteIpForwardEntry2(entry);
+        self.entries
+            .retain(|entry| !matches!(unsafe { DeleteIpForwardEntry2(entry) }, 0 | 2 | 1168));
+        if let Some(ipv6) = self.ipv6 {
+            if matches!(unsafe { DeleteUnicastIpAddressEntry(&ipv6) }, 0 | 2 | 1168) {
+                self.ipv6 = None;
             }
         }
-        if let Some(ipv6) = self.ipv6.take() {
-            unsafe {
-                DeleteUnicastIpAddressEntry(&ipv6);
-            }
-        }
+        let _ = self.save_journal();
     }
 }
 
@@ -314,4 +592,47 @@ pub fn verify(name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_records_preserve_addresses_and_identity() {
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        row.InterfaceIndex = 42;
+        row.InterfaceLuid.Value = 0x1234;
+        row.DestinationPrefix.Prefix = sock("192.0.2.0".parse().unwrap());
+        row.DestinationPrefix.PrefixLength = 24;
+        row.NextHop = sock("192.0.2.1".parse().unwrap());
+        row.Metric = 7;
+        row.Protocol = 3;
+        let record = route_record(&row).unwrap();
+        assert_eq!(record["destination"], "192.0.2.0");
+        assert_eq!(record["gateway"], "192.0.2.1");
+        assert_eq!(record["interface"], 42);
+        assert_eq!(record["luid"], 0x1234);
+        assert_eq!(record["metric"], 7);
+        assert_eq!(record["protocol"], 3);
+    }
+
+    #[test]
+    fn recovery_removes_empty_records_and_preserves_invalid_ones() {
+        let dir =
+            std::env::temp_dir().join(format!("foxray-route-test-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("routes.json");
+        fs::write(
+            &file,
+            br#"{"version":1,"routes":[],"ipv6_index":null,"ipv6_luid":null}"#,
+        )
+        .unwrap();
+        recover_stale(&file).unwrap();
+        assert!(!file.exists());
+        fs::write(&file, b"invalid").unwrap();
+        assert!(recover_stale(&file).is_err());
+        assert!(file.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

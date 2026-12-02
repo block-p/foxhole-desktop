@@ -61,6 +61,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: choco install nsis --yes --no-progress
+      - name: Verify Windows proxy and route records
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo test --locked windows_routes::tests
+          cargo test --locked http_proxy_tests
       - name: Build and package
         shell: bash
         run: |

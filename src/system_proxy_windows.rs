@@ -153,11 +153,18 @@ fn set(connection: Option<&str>, value: &serde_json::Value) -> Result<(), String
         )
     };
     if notified == 0 {
-        return Err(format!("Could not notify Windows about proxy settings: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "Could not notify Windows about proxy settings: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    let refreshed = unsafe { InternetSetOptionW(ptr::null(), INTERNET_OPTION_REFRESH, ptr::null(), 0) };
+    let refreshed =
+        unsafe { InternetSetOptionW(ptr::null(), INTERNET_OPTION_REFRESH, ptr::null(), 0) };
     if refreshed == 0 {
-        return Err(format!("Could not refresh Windows proxy settings: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "Could not refresh Windows proxy settings: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -203,6 +210,10 @@ impl SystemProxy {
             }
         }
         Ok(Self)
+    }
+
+    pub fn disable(self) -> Result<(), String> {
+        restore()
     }
 }
 

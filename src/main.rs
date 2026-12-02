@@ -933,8 +933,13 @@ impl FoxholeApp {
                         .map(|_| ());
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     let result = Ok(());
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    #[cfg(target_os = "linux")]
                     drop(connection.system_proxy.take());
+                    #[cfg(target_os = "windows")]
+                    let result = match connection.system_proxy.take() {
+                        Some(system_proxy) => result.and(system_proxy.disable()),
+                        None => result,
+                    };
                     connection.proxy.stop_and_wait();
                     result
                 })

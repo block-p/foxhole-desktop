@@ -2,7 +2,10 @@ use crate::network;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{mpsc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -44,7 +47,9 @@ impl Tunnel {
         let token = format!("{:032x}", rand::random::<u128>());
         let launch_token = token.clone();
         let (launch_tx, launch_rx) = mpsc::sync_channel(1);
-        thread::spawn(move || { let _ = launch_tx.send(launch_elevated_helper(port, &launch_token)); });
+        thread::spawn(move || {
+            let _ = launch_tx.send(launch_elevated_helper(port, &launch_token));
+        });
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut control = loop {
@@ -88,22 +93,33 @@ impl Tunnel {
         writeln!(control, "{payload}").map_err(|error| error.to_string())?;
         control.flush().map_err(|error| error.to_string())?;
 
-        control.set_read_timeout(Some(Duration::from_millis(250))).map_err(|e| e.to_string())?;
+        control
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .map_err(|e| e.to_string())?;
         let mut response = Vec::new();
         while !response.ends_with(b"\n") {
-            if cancelled.load(Ordering::Relaxed) { return Err("Connection cancelled.".into()); }
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Connection cancelled.".into());
+            }
             if Instant::now() >= deadline || response.len() >= 16_384 {
-                return Err("Windows system tunnel did not respond. Check the administrator prompt.".into());
+                return Err(
+                    "Windows system tunnel did not respond. Check the administrator prompt.".into(),
+                );
             }
             let mut byte = [0u8; 1];
             match control.read(&mut byte) {
                 Ok(0) => return Err("Windows system tunnel stopped during startup.".into()),
                 Ok(_) => response.push(byte[0]),
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {},
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
                 Err(error) => return Err(format!("Windows system tunnel failed: {error}")),
             }
         }
-        let response = String::from_utf8(response).map_err(|_| "Invalid Windows tunnel response.")?;
+        let response =
+            String::from_utf8(response).map_err(|_| "Invalid Windows tunnel response.")?;
         let response = response.trim();
         let name = response
             .strip_prefix("READY ")
@@ -313,6 +329,7 @@ fn run_helper(
     local: SocketAddr,
     bypass: Vec<cidr::IpCidr>,
 ) -> Result<(), String> {
+    let _exclusive = TunnelLock::acquire()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -323,6 +340,8 @@ fn run_helper(
         let address: IpAddr = TUN_ADDRESS.into();
         let netmask: IpAddr = TUN_NETMASK.into();
         let dll_path = extract_wintun()?;
+        let journal = dll_path.with_file_name("tunnel-routes-v1.json");
+        crate::windows_routes::recover_stale(&journal)?;
         let name = "Foxray";
         let mut config = tun::Configuration::default();
         config
@@ -351,7 +370,7 @@ fn run_helper(
         args.setup = false;
         args.bypass.clear();
 
-        let mut routes = crate::windows_routes::Routes::setup(&tun_name, &bypass)?;
+        let mut routes = crate::windows_routes::Routes::setup(&tun_name, &bypass, journal)?;
 
         control
             .set_read_timeout(None)
@@ -379,7 +398,13 @@ fn run_helper(
                     stop.cancel();
                     break proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string());
                 }
-                _ = route_check.tick() => routes.refresh_disconnected_bypasses(),
+                _ = route_check.tick() => {
+                    if let Err(error) = routes.refresh_disconnected_bypasses() {
+                        stop.cancel();
+                        let _ = proxy.await;
+                        break Err(error);
+                    }
+                },
             }
         };
         let route_cleanup = routes.cleanup();
@@ -390,6 +415,40 @@ fn run_helper(
         let _ = control.flush();
         Ok(())
     })
+}
+
+struct TunnelLock(windows_sys::Win32::Foundation::HANDLE);
+
+impl TunnelLock {
+    fn acquire() -> Result<Self, String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SetLastError},
+            System::Threading::CreateMutexW,
+        };
+        let name: Vec<u16> = "Global\\FoxrayTunnelSession"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        unsafe { SetLastError(0) };
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!(
+                "Could not lock the Windows tunnel: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            return Err("Another Foxray tunnel session is already running.".into());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for TunnelLock {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
 }
 
 fn extract_wintun() -> Result<std::path::PathBuf, String> {
