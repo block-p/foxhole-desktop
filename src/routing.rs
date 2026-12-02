@@ -290,6 +290,21 @@ pub fn parse_bypass(value: &str) -> Result<IpCidr, String> {
     Ok(cidr)
 }
 
+#[cfg(test)]
+mod bypass_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn host_routes_keep_their_prefix_when_sent_to_the_helper() {
+        for value in ["8.8.8.8/32", "2001:4860:4860::8888/128"] {
+            let network = parse_bypass(value).unwrap();
+            let serialized = format!("{network:#}");
+            assert_eq!(parse_bypass(&serialized).unwrap(), network);
+            assert!(serialized.contains('/'));
+        }
+    }
+}
+
 pub fn config_dir() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     let platform_config = std::env::var_os("APPDATA").map(PathBuf::from);

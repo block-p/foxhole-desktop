@@ -81,6 +81,9 @@ pub struct Proxy {
     pub upstream: SocketAddr,
     pub traffic: Arc<Traffic>,
     state: Arc<Upstream>,
+    account: Arc<RwLock<FirefoxAccount>>,
+    login_required: Arc<AtomicBool>,
+    account_generation: Arc<AtomicU64>,
     pub initial_ip: Option<network::PublicIp>,
     recovering: Arc<AtomicBool>,
     failure: Arc<RwLock<Option<String>>>,
@@ -200,6 +203,12 @@ impl Proxy {
             traffic: traffic.clone(),
         });
         let worker_failure = failure.clone();
+        let account = Arc::new(RwLock::new(account));
+        let login_required = Arc::new(AtomicBool::new(false));
+        let account_generation = Arc::new(AtomicU64::new(0));
+        let worker_account = account.clone();
+        let worker_login_required = login_required.clone();
+        let worker_account_generation = account_generation.clone();
         let recovering = Arc::new(AtomicBool::new(false));
         let worker_recovering = recovering.clone();
         let worker_state = state.clone();
@@ -209,7 +218,9 @@ impl Proxy {
                 rt.block_on(run(
                     listener,
                     worker_state,
-                    account,
+                    worker_account,
+                    worker_login_required,
+                    worker_account_generation,
                     stop_rx,
                     worker_failure,
                     worker_recovering,
@@ -223,6 +234,9 @@ impl Proxy {
             upstream,
             traffic,
             state,
+            account,
+            login_required,
+            account_generation,
             initial_ip: None,
             failure,
             recovering,
@@ -376,6 +390,20 @@ impl Proxy {
     pub fn failure(&self) -> Option<String> {
         self.failure.read().unwrap().clone()
     }
+
+    pub fn login_required(&self) -> bool {
+        self.login_required.load(Ordering::Acquire)
+    }
+
+    pub fn resume_with_account(&self, account: FirefoxAccount) -> bool {
+        if !self.login_required() || !account.verified { return false; }
+        let mut current = self.account.write().unwrap();
+        if current.auth_token.as_str() == account.auth_token.as_str() { return false; }
+        *current = account;
+        self.account_generation.fetch_add(1, Ordering::Release);
+        self.login_required.store(false, Ordering::Release);
+        true
+    }
 }
 
 fn root_certificates() -> RootCertStore {
@@ -413,7 +441,9 @@ pub(crate) struct Upstream {
 async fn run(
     listener: TcpListener,
     upstream: Arc<Upstream>,
-    account: FirefoxAccount,
+    account: Arc<RwLock<FirefoxAccount>>,
+    login_required: Arc<AtomicBool>,
+    account_generation: Arc<AtomicU64>,
     mut stop: oneshot::Receiver<()>,
     failure: Arc<RwLock<Option<String>>>,
     recovering: Arc<AtomicBool>,
@@ -425,6 +455,7 @@ async fn run(
     let mut next_renewal = Instant::now();
     let mut next_probe = Instant::now() + Duration::from_secs(30);
     let mut retry = Duration::from_secs(2);
+    let mut previous_generation = account_generation.load(Ordering::Acquire);
     #[cfg(target_os = "windows")]
     let mut renewal_attempt = 0usize;
     let mut failed_probes = 0;
@@ -442,6 +473,13 @@ async fn run(
             _ = &mut stop => break,
             _ = tick.tick() => {
                 let now = Instant::now();
+                let generation = account_generation.load(Ordering::Acquire);
+                if generation != previous_generation {
+                    previous_generation = generation;
+                    retry = Duration::from_secs(2);
+                    next_renewal = now;
+                    recovering_since = None;
+                }
                 #[cfg(target_os = "windows")]
                 {
                     let route = crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
@@ -451,7 +489,7 @@ async fn run(
                         route_changed = !health.is_empty();
                     }
                 }
-                if recovering.load(Ordering::Relaxed) {
+                if recovering.load(Ordering::Relaxed) && !login_required.load(Ordering::Acquire) {
                     let started = *recovering_since.get_or_insert(now);
                     if now.duration_since(started) >= Duration::from_secs(180) {
                         *failure.write().unwrap() = Some("Connection lost after repeated reconnect attempts.".into());
@@ -465,7 +503,7 @@ async fn run(
                     if !recovering.swap(true, Ordering::Relaxed) {
                         clients.abort_all();
                     }
-                } else if now >= next_probe && health.is_empty() {
+                } else if !login_required.load(Ordering::Acquire) && now >= next_probe && health.is_empty() {
                     let upstream = upstream.clone();
                     let is_recovering = recovering.load(Ordering::Relaxed);
                     let alternatives = upstream.alternatives.read().unwrap().clone();
@@ -497,10 +535,10 @@ async fn run(
                         false
                     });
                 }
-                if expires.saturating_duration_since(now) <= Duration::from_secs(90)
+                if !login_required.load(Ordering::Acquire) && expires.saturating_duration_since(now) <= Duration::from_secs(90)
                     && now >= next_renewal && renewal.is_empty()
                 {
-                    let account = account.clone();
+                    let account = account.read().unwrap().clone();
                     let via_proxy = local_proxy.filter(|_| expires > now && !recovering.load(Ordering::Relaxed));
                     #[cfg(target_os = "windows")]
                     let renewal_addresses = upstream.renewal_addresses.read().unwrap().iter()
@@ -528,6 +566,10 @@ async fn run(
                     if recovering.load(Ordering::Relaxed) {
                         next_probe = Instant::now();
                     }
+                } else if matches!(&result, Some(Ok(Err(error))) if error == auth::SESSION_INVALID) {
+                    login_required.store(true, Ordering::Release);
+                    if !recovering.swap(true, Ordering::Relaxed) { clients.abort_all(); }
+                    health.abort_all();
                 } else {
                     #[cfg(target_os = "windows")]
                     { renewal_attempt = renewal_attempt.wrapping_add(1); }
@@ -536,6 +578,7 @@ async fn run(
                 }
             }
             result = health.join_next(), if !health.is_empty() => {
+                if login_required.load(Ordering::Acquire) { continue; }
                 if matches!(result, Some(Ok(true))) && upstream.pass.read().unwrap().expires > Instant::now() {
                     failed_probes = 0;
                     recovering.store(false, Ordering::Relaxed);

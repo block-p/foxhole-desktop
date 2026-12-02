@@ -48,7 +48,7 @@ impl Tunnel {
                 &upstream.to_string(),
             ])
             .args(kill_switch.then_some("--kill-switch"))
-            .args(bypass.iter().map(ToString::to_string))
+            .args(bypass.iter().map(|network| format!("{network:#}")))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

@@ -76,16 +76,8 @@ impl Routes {
     pub fn setup(name: &str, bypass: &[IpCidr], journal: PathBuf) -> Result<Self, String> {
         let mut original = Vec::new();
         for network in bypass {
-            let (ip, bits) = network
-                .to_string()
-                .split_once('/')
-                .ok_or("Invalid bypass network")
-                .and_then(|(ip, bits)| {
-                    Ok((
-                        ip.parse::<IpAddr>().map_err(|_| "Invalid bypass address")?,
-                        bits.parse::<u8>().map_err(|_| "Invalid bypass prefix")?,
-                    ))
-                })?;
+            let ip = network.first_address();
+            let bits = network.network_length();
             original.push((ip, bits, best(ip)?));
         }
         let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
@@ -601,6 +593,11 @@ pub fn verify(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
 
     #[test]
     fn route_records_preserve_addresses_and_identity() {
@@ -638,5 +635,114 @@ mod tests {
         assert!(recover_stale(&file).is_err());
         assert!(file.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct ChildGuard {
+        child: Child,
+        journal: PathBuf,
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = recover_stale(&self.journal);
+            if let Some(dir) = self.journal.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "temporarily changes Windows routes and requires administrator access"]
+    fn route_holder_child() {
+        let journal = PathBuf::from(
+            std::env::var_os("FOXRAY_TEST_ROUTE_JOURNAL").expect("Missing test journal"),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut config = tun::Configuration::default();
+            let dll = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/wintun/wintun.dll");
+            config
+                .tun_name("FoxrayCI")
+                .address(Ipv4Addr::new(172, 31, 255, 2))
+                .destination(Ipv4Addr::new(172, 31, 255, 1))
+                .netmask(Ipv4Addr::new(255, 255, 255, 252))
+                .mtu(1500)
+                .up()
+                .platform_config(|platform| {
+                    platform.wintun_file(dll);
+                });
+            let device =
+                tun::create_as_async(&config).expect("Could not create Wintun test adapter");
+            let name = tun::AbstractDevice::tun_name(&*device).unwrap();
+            let bypass = ["8.8.8.8/32".parse::<IpCidr>().unwrap()];
+            let _routes =
+                Routes::setup(&name, &bypass, journal).expect("Could not set up test routes");
+            println!("FOXRAY_ROUTES_READY");
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        });
+    }
+
+    #[test]
+    #[ignore = "temporarily changes Windows routes and requires administrator access"]
+    fn routes_recover_after_forced_exit() {
+        let original = best("1.1.1.1".parse().unwrap()).expect("No baseline route");
+        let original_bypass = best("8.8.8.8".parse().unwrap()).expect("No baseline bypass route");
+        let dir = std::env::temp_dir().join(format!(
+            "foxray-route-integration-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let journal = dir.join("routes.json");
+        let mut child = ChildGuard {
+            child: Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "windows_routes::tests::route_holder_child",
+                    "--nocapture",
+                ])
+                .env("FOXRAY_TEST_ROUTE_JOURNAL", &journal)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+            journal: journal.clone(),
+        };
+        let stdout = child.child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let ready = BufReader::new(stdout)
+                .lines()
+                .any(|line| line.is_ok_and(|line| line.contains("FOXRAY_ROUTES_READY")));
+            let _ = tx.send(ready);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(45)),
+            Ok(true),
+            "Tunnel helper did not start"
+        );
+        let active = best("1.1.1.1".parse().unwrap()).expect("Tunnel route missing");
+        assert_ne!(active.InterfaceIndex, original.InterfaceIndex);
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        recover_stale(&journal).expect("Could not recover routes after forced termination");
+        let restored = best("1.1.1.1".parse().unwrap()).expect("Original route missing");
+        assert_eq!(restored.InterfaceIndex, original.InterfaceIndex);
+        let restored_bypass =
+            best("8.8.8.8".parse().unwrap()).expect("Original bypass route missing");
+        assert_eq!(
+            restored_bypass.InterfaceIndex,
+            original_bypass.InterfaceIndex
+        );
+        assert_eq!(
+            restored_bypass.DestinationPrefix.PrefixLength,
+            original_bypass.DestinationPrefix.PrefixLength
+        );
+        assert!(!journal.exists());
     }
 }

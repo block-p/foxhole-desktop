@@ -82,13 +82,13 @@ impl Tunnel {
             }
         };
 
-        let bypass = bypass.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let bypass = bypass.iter().map(|network| format!("{network:#}")).collect::<Vec<_>>();
         let payload = serde_json::json!({
             "local": local.to_string(),
             "upstream": upstream.to_string(),
             "bypass": bypass,
             "kill_switch": kill_switch,
-            "firewall_bypass": firewall_bypass.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "firewall_bypass": firewall_bypass.iter().map(|network| format!("{network:#}")).collect::<Vec<_>>(),
         });
         writeln!(control, "{payload}").map_err(|error| error.to_string())?;
         control.flush().map_err(|error| error.to_string())?;

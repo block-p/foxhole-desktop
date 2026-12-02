@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 #[cfg(any(target_os = "android", not(target_os = "ios")))]
 type HmacSha256 = Hmac<Sha256>;
 
+pub const SESSION_INVALID: &str = "Mozilla sign-in session is invalid. Sign in to Firefox again.";
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const API_HOST: &str = "api.accounts.firefox.com";
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -94,6 +96,9 @@ pub fn request_vpn_token(account: &FirefoxAccount) -> Result<crate::guardian::Pa
         let status = response.status;
         let document: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
+            if status == 401 && document["errno"].as_u64() == Some(110) {
+                return Err(SESSION_INVALID.into());
+            }
             let message = document
                 .get("message")
                 .and_then(Value::as_str)

@@ -59,6 +59,8 @@ struct Connection {
     kill_switch: bool,
     failed: bool,
     recovering: bool,
+    login_prompted: bool,
+    next_login_check: Instant,
     #[cfg(target_os = "linux")]
     apps: Vec<app_vpn::AppSession>,
 }
@@ -272,11 +274,30 @@ impl FoxholeApp {
     }
 
     fn check_account(&mut self, cx: &mut Context<Self>) {
-        if self.connection.is_some() || self.connecting || self.account_busy {
+        let needs_login = self.connection.as_ref().is_some_and(|connection| connection.proxy.login_required());
+        if (self.connection.is_some() && !needs_login) || self.connecting || self.account_busy {
             return;
         }
+        let state = account::check_firefox_account();
+        self.finish_account_check(state, cx);
+    }
 
-        self.apply_firefox_account(account::check_firefox_account());
+    fn finish_account_check(&mut self, state: AccountState, cx: &mut Context<Self>) {
+        let needs_login = self.connection.as_ref().is_some_and(|connection| connection.proxy.login_required());
+        if needs_login {
+            if let AccountState::SignedIn(account) = &state {
+                if self.connection.as_ref().is_some_and(|connection| connection.proxy.resume_with_account(account.clone())) {
+                    self.apply_firefox_account(state);
+                    self.account_status = "New Firefox session found. Reconnecting to the same region…".into();
+                } else {
+                    self.account_status = "Sign in again in Firefox, then check the account.".into();
+                }
+            } else {
+                self.apply_firefox_account(state);
+            }
+        } else {
+            self.apply_firefox_account(state);
+        }
         cx.notify();
     }
 
@@ -799,6 +820,8 @@ impl FoxholeApp {
                             kill_switch: whole_system && rules.kill_switch,
                             failed: false,
                             recovering: false,
+                            login_prompted: false,
+                            next_login_check: Instant::now(),
                             #[cfg(target_os = "linux")]
                             apps: Vec::new(),
                         },
@@ -1084,6 +1107,30 @@ impl FoxholeApp {
             return;
         }
         let recovering = connection.proxy.recovering();
+        let login_required = connection.proxy.login_required();
+        if login_required && !connection.login_prompted {
+            connection.login_prompted = true;
+            self.page = Page::Account;
+            self.account_status = auth::SESSION_INVALID.into();
+            cx.notify();
+        } else if !login_required {
+            connection.login_prompted = false;
+        }
+        if login_required && Instant::now() >= connection.next_login_check && !self.account_busy {
+            connection.next_login_check = Instant::now() + Duration::from_secs(5);
+            self.account_busy = true;
+            let request = self.account_request;
+            cx.spawn(async move |this, cx| {
+                let state = cx.background_spawn(async { account::check_firefox_account() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.account_request != request { return; }
+                    this.account_busy = false;
+                    if this.connection.as_ref().is_some_and(|connection| connection.proxy.login_required()) {
+                        this.finish_account_check(state, cx);
+                    }
+                });
+            }).detach();
+        }
         if connection.recovering != recovering {
             connection.recovering = recovering;
             cx.notify();

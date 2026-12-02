@@ -168,36 +168,7 @@ impl KillSwitch {
             for network in bypass {
                 self.allow_bypass(sublayer_key, *network)?;
             }
-            for (layer, local_port, remote_port) in [
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, 68u16, 67u16),
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, 546u16, 547u16),
-                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, 68u16, 67u16),
-                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 546u16, 547u16),
-            ] {
-                let mut filters = [
-                    condition(
-                        FWPM_CONDITION_IP_PROTOCOL,
-                        FWP_MATCH_EQUAL,
-                        FWP_UINT8,
-                        FWP_CONDITION_VALUE0_0 { uint8: 17 },
-                    ),
-                    condition(
-                        FWPM_CONDITION_IP_LOCAL_PORT,
-                        FWP_MATCH_EQUAL,
-                        FWP_UINT16,
-                        FWP_CONDITION_VALUE0_0 { uint16: local_port },
-                    ),
-                    condition(
-                        FWPM_CONDITION_IP_REMOTE_PORT,
-                        FWP_MATCH_EQUAL,
-                        FWP_UINT16,
-                        FWP_CONDITION_VALUE0_0 {
-                            uint16: remote_port,
-                        },
-                    ),
-                ];
-                self.add(layer, sublayer_key, 15, FWP_ACTION_PERMIT, &mut filters)?;
-            }
+            self.allow_network_control(sublayer_key)?;
             Ok(())
         })();
         unsafe {
@@ -206,11 +177,157 @@ impl KillSwitch {
         result
     }
 
+    fn allow_network_control(&self, sublayer: GUID) -> Result<(), String> {
+        let mut link_local = FWP_V6_ADDR_AND_MASK {
+            addr: "fe80::".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+            prefixLength: 10,
+        };
+        let mut multicast = [
+            FWP_BYTE_ARRAY16 {
+                byteArray16: "ff02::1:2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+            },
+            FWP_BYTE_ARRAY16 {
+                byteArray16: "ff05::1:3".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+            },
+        ];
+        for (kind, layer, local_port, remote_port) in [
+            (0, FWPM_LAYER_ALE_AUTH_CONNECT_V4, 68u16, 67u16),
+            (1, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, 68u16, 67u16),
+            (2, FWPM_LAYER_ALE_AUTH_CONNECT_V6, 546u16, 547u16),
+            (3, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 546u16, 547u16),
+        ] {
+            let mut filters = vec![
+                condition(
+                    FWPM_CONDITION_IP_PROTOCOL,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT8,
+                    FWP_CONDITION_VALUE0_0 { uint8: 17 },
+                ),
+                condition(
+                    FWPM_CONDITION_IP_LOCAL_PORT,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT16,
+                    FWP_CONDITION_VALUE0_0 { uint16: local_port },
+                ),
+                condition(
+                    FWPM_CONDITION_IP_REMOTE_PORT,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT16,
+                    FWP_CONDITION_VALUE0_0 {
+                        uint16: remote_port,
+                    },
+                ),
+            ];
+            if kind == 0 {
+                filters.push(condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT32,
+                    FWP_CONDITION_VALUE0_0 { uint32: u32::MAX },
+                ));
+                self.add(layer, sublayer, 15, FWP_ACTION_PERMIT, &mut filters)?;
+            } else if kind == 2 {
+                filters.push(condition(
+                    FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_V6_ADDR_MASK,
+                    FWP_CONDITION_VALUE0_0 {
+                        v6AddrMask: &mut link_local,
+                    },
+                ));
+                for target in &mut multicast {
+                    let mut with_target = filters.clone();
+                    with_target.push(condition(
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        FWP_MATCH_EQUAL,
+                        FWP_BYTE_ARRAY16_TYPE,
+                        FWP_CONDITION_VALUE0_0 {
+                            byteArray16: target,
+                        },
+                    ));
+                    self.add(layer, sublayer, 15, FWP_ACTION_PERMIT, &mut with_target)?;
+                }
+            } else {
+                if kind == 3 {
+                    filters.push(condition(
+                        FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                        FWP_MATCH_EQUAL,
+                        FWP_V6_ADDR_MASK,
+                        FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut link_local,
+                        },
+                    ));
+                    filters.push(condition(
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        FWP_MATCH_EQUAL,
+                        FWP_V6_ADDR_MASK,
+                        FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut link_local,
+                        },
+                    ));
+                }
+                self.add(layer, sublayer, 15, FWP_ACTION_PERMIT, &mut filters)?;
+            }
+        }
+        let mut routers = FWP_BYTE_ARRAY16 {
+            byteArray16: "ff02::2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+        };
+        for (layer, kind) in [
+            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, 133u16),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 134u16),
+            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, 135u16),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 135u16),
+            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, 136u16),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 136u16),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 137u16),
+        ] {
+            let mut filters = vec![
+                condition(
+                    FWPM_CONDITION_IP_PROTOCOL,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT8,
+                    FWP_CONDITION_VALUE0_0 { uint8: 58 },
+                ),
+                condition(
+                    FWPM_CONDITION_IP_LOCAL_PORT,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT16,
+                    FWP_CONDITION_VALUE0_0 { uint16: kind },
+                ),
+                condition(
+                    FWPM_CONDITION_IP_REMOTE_PORT,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT16,
+                    FWP_CONDITION_VALUE0_0 { uint16: 0 },
+                ),
+            ];
+            if kind == 133 {
+                filters.push(condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_BYTE_ARRAY16_TYPE,
+                    FWP_CONDITION_VALUE0_0 {
+                        byteArray16: &mut routers,
+                    },
+                ));
+            } else if kind == 134 || kind == 137 {
+                filters.push(condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_V6_ADDR_MASK,
+                    FWP_CONDITION_VALUE0_0 {
+                        v6AddrMask: &mut link_local,
+                    },
+                ));
+            }
+            self.add(layer, sublayer, 15, FWP_ACTION_PERMIT, &mut filters)?;
+        }
+        Ok(())
+    }
+
     fn allow_bypass(&self, sublayer: GUID, network: IpCidr) -> Result<(), String> {
-        let text = network.to_string();
-        let (ip, bits) = text.split_once('/').ok_or("Invalid firewall bypass")?;
-        let ip: IpAddr = ip.parse().map_err(|_| "Invalid firewall bypass")?;
-        let bits: u8 = bits.parse().map_err(|_| "Invalid firewall bypass")?;
+        let ip = network.first_address();
+        let bits = network.network_length();
         match ip {
             IpAddr::V4(ip) => {
                 let mut range = FWP_V4_ADDR_AND_MASK {
@@ -439,7 +556,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap(),
         );
