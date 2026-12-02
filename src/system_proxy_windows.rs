@@ -257,3 +257,39 @@ pub fn save_preference(enabled: bool) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RestoreOriginal(serde_json::Value);
+    impl Drop for RestoreOriginal {
+        fn drop(&mut self) {
+            let _ = set(None, &self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "temporarily changes the current user's Windows proxy"]
+    fn restores_previous_settings_and_preserves_manual_changes() {
+        let directory = std::env::temp_dir().join(format!("foxray-proxy-test-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&directory).unwrap();
+        // This ignored test runs in its own process on the disposable Windows runner.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &directory); }
+        let original = query(None).expect("Could not capture original proxy");
+        let _restore = RestoreOriginal(original.clone());
+
+        let proxy = SystemProxy::enable("127.0.0.1:19080".parse().unwrap()).unwrap();
+        assert_eq!(query(None).unwrap()["server"], "127.0.0.1:19080");
+        proxy.disable().unwrap();
+        assert_eq!(query(None).unwrap(), original);
+
+        let proxy = SystemProxy::enable("127.0.0.1:19080".parse().unwrap()).unwrap();
+        let mut manual = query(None).unwrap();
+        manual["server"] = "127.0.0.1:19081".into();
+        set(None, &manual).unwrap();
+        proxy.disable().unwrap();
+        assert_eq!(query(None).unwrap(), manual);
+        let _ = fs::remove_dir_all(directory);
+    }
+}
