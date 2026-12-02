@@ -228,7 +228,7 @@ pub fn verify_public_ip(interface: &str) -> Result<network::PublicIp, String> {
 
 fn peer_process_id(stream: &TcpStream) -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_ALL,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
     let local = stream.local_addr().ok()?;
@@ -247,7 +247,7 @@ fn peer_process_id(stream: &TcpStream) -> Option<u32> {
             if count > capacity { return None; }
             let rows = unsafe { std::slice::from_raw_parts(table.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count) };
             let loopback = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
-            if let Some(row) = rows.iter().find(|row| row.dwLocalAddr == loopback
+            if let Some(row) = rows.iter().find(|row| row.dwState == MIB_TCP_STATE_ESTAB as u32 && row.dwLocalAddr == loopback
                 && row.dwRemoteAddr == loopback
                 && u16::from_be(row.dwLocalPort as u16) == peer.port()
                 && u16::from_be(row.dwRemotePort as u16) == local.port()) {
