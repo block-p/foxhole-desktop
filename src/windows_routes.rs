@@ -76,7 +76,12 @@ pub struct Routes {
     journal: PathBuf,
 }
 impl Routes {
-    pub fn setup(name: &str, bypass: &[IpCidr], user_bypass: &[IpCidr], journal: PathBuf) -> Result<Self, String> {
+    pub fn setup(
+        name: &str,
+        bypass: &[IpCidr],
+        user_bypass: &[IpCidr],
+        journal: PathBuf,
+    ) -> Result<Self, String> {
         let mut original = Vec::new();
         for network in bypass {
             let ip = network.first_address();
@@ -122,7 +127,9 @@ impl Routes {
             item.DestinationPrefix.PrefixLength = bits;
             item.Metric = 1;
             result.add(item)?;
-            result.server_routes.push(bits == 32 && !user_bypass.iter().any(|entry| entry.contains(&ip)));
+            result
+                .server_routes
+                .push(bits == 32 && !user_bypass.iter().any(|entry| entry.contains(&ip)));
         }
         result.bypass_count = result.entries.len();
         let mut ipv6 = MIB_UNICASTIPADDRESS_ROW::default();
@@ -291,7 +298,10 @@ impl Routes {
                 continue;
             }
             if old.InterfaceIndex == candidate.InterfaceIndex
-                && unsafe { old.NextHop.Ipv4.sin_addr.S_un.S_addr == candidate.NextHop.Ipv4.sin_addr.S_un.S_addr }
+                && unsafe {
+                    old.NextHop.Ipv4.sin_addr.S_un.S_addr
+                        == candidate.NextHop.Ipv4.sin_addr.S_un.S_addr
+                }
             {
                 continue;
             }
@@ -574,7 +584,9 @@ pub fn physical_fingerprint() -> Option<(u32, u32)> {
 }
 
 fn default_identity(route: MIB_IPFORWARD_ROW2) -> (u32, u32) {
-    (route.InterfaceIndex, unsafe { route.NextHop.Ipv4.sin_addr.S_un.S_addr })
+    (route.InterfaceIndex, unsafe {
+        route.NextHop.Ipv4.sin_addr.S_un.S_addr
+    })
 }
 
 pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
@@ -709,7 +721,9 @@ mod tests {
             let bypass = ["8.8.8.8/32".parse::<IpCidr>().unwrap()];
             let mut routes =
                 Routes::setup(&name, &bypass, &[], journal).expect("Could not set up test routes");
-            routes.refresh_disconnected_bypasses().expect("Could not check physical routes");
+            routes
+                .refresh_disconnected_bypasses()
+                .expect("Could not check physical routes");
             println!("FOXRAY_ROUTES_READY");
             std::io::stdout().flush().unwrap();
             std::thread::sleep(Duration::from_secs(60));
@@ -720,10 +734,8 @@ mod tests {
     #[ignore = "temporarily changes Windows routes and requires administrator access"]
     fn routes_clean_up_when_setup_is_dropped() {
         let original = best("1.1.1.1".parse().unwrap()).expect("No baseline route");
-        let dir = std::env::temp_dir().join(format!(
-            "foxray-route-drop-{:016x}",
-            rand::random::<u64>()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("foxray-route-drop-{:016x}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let journal = dir.join("routes.json");
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -743,8 +755,10 @@ mod tests {
                 .platform_config(|platform| {
                     platform.wintun_file(dll);
                 });
-            let device = tun::create_as_async(&config).expect("Could not create Wintun test adapter");
+            let device =
+                tun::create_as_async(&config).expect("Could not create Wintun test adapter");
             let name = tun::AbstractDevice::tun_name(&*device).unwrap();
+            let tunnel_index = interface_index(&name).unwrap();
             let routes = Routes::setup(&name, &[], &[], journal.clone())
                 .expect("Could not set up temporary tunnel routes");
             assert_ne!(
@@ -752,9 +766,23 @@ mod tests {
                 original.InterfaceIndex
             );
             drop(routes);
-            assert_eq!(
+            let mut table = ptr::null_mut();
+            status(
+                unsafe { GetIpForwardTable2(AF_INET, &mut table) },
+                "Reading restored routes",
+            )
+            .expect("Could not inspect restored routes");
+            let count = unsafe { (*table).NumEntries } as usize;
+            let entries = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+            let original_route_present = entries
+                .iter()
+                .any(|entry| route_record(entry).ok() == route_record(&original).ok());
+            unsafe { FreeMibTable(table.cast()) };
+            assert!(original_route_present, "The original route was removed");
+            assert_ne!(
                 best("1.1.1.1".parse().unwrap()).unwrap().InterfaceIndex,
-                original.InterfaceIndex
+                tunnel_index,
+                "A Foxray route remained active after cleanup"
             );
             assert!(!journal.exists());
             drop(device);
