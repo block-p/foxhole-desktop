@@ -1,5 +1,5 @@
 use cidr::IpCidr;
-use std::{net::IpAddr, os::windows::ffi::OsStrExt, ptr};
+use std::{net::{IpAddr, SocketAddr}, os::windows::ffi::OsStrExt, ptr};
 use windows_sys::{
     Win32::{
         Foundation::HANDLE,
@@ -26,15 +26,15 @@ pub struct KillSwitch {
     engine: HANDLE,
 }
 impl KillSwitch {
-    pub fn install(interface: &str, bypass: &[IpCidr]) -> Result<Self, String> {
-        Self::install_policy(interface, bypass, true)
+    pub fn install(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr]) -> Result<Self, String> {
+        Self::install_policy(interface, bypass, vpn_endpoints, true)
     }
 
     pub fn install_dns_protection(interface: &str) -> Result<Self, String> {
-        Self::install_policy(interface, &[], false)
+        Self::install_policy(interface, &[], &[], false)
     }
 
-    fn install_policy(interface: &str, bypass: &[IpCidr], block_all: bool) -> Result<Self, String> {
+    fn install_policy(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool) -> Result<Self, String> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
             ..Default::default()
@@ -57,7 +57,7 @@ impl KillSwitch {
             unsafe { FwpmTransactionBegin0(engine, 0) },
             "Starting a firewall transaction",
         )?;
-        let result = guard.configure(interface, bypass, block_all);
+        let result = guard.configure(interface, bypass, vpn_endpoints, block_all);
         if let Err(error) = result {
             unsafe {
                 FwpmTransactionAbort0(engine);
@@ -71,7 +71,7 @@ impl KillSwitch {
         Ok(guard)
     }
 
-    fn configure(&self, interface: &str, bypass: &[IpCidr], block_all: bool) -> Result<(), String> {
+    fn configure(&self, interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool) -> Result<(), String> {
         let sublayer_key = GUID::from_u128(rand::random::<u128>());
         let mut name: Vec<u16> = "Foxray VPN Kill Switch"
             .encode_utf16()
@@ -162,19 +162,6 @@ impl KillSwitch {
                     FWP_ACTION_PERMIT,
                     std::slice::from_mut(&mut tun),
                 )?;
-                let mut app = condition(
-                    FWPM_CONDITION_ALE_APP_ID,
-                    FWP_MATCH_EQUAL,
-                    FWP_BYTE_BLOB_TYPE,
-                    FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
-                );
-                self.add(
-                    layer,
-                    sublayer_key,
-                    15,
-                    FWP_ACTION_PERMIT,
-                    std::slice::from_mut(&mut app),
-                )?;
             }
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -198,6 +185,11 @@ impl KillSwitch {
             }
             for network in bypass {
                 self.allow_bypass(sublayer_key, *network)?;
+            }
+            if block_all {
+                for network in vpn_endpoints {
+                    self.allow_app_bypass(sublayer_key, app_id, *network)?;
+                }
             }
             self.allow_network_control(sublayer_key)?;
             Ok(())
@@ -416,6 +408,45 @@ impl KillSwitch {
         Ok(())
     }
 
+    fn allow_app_bypass(&self, sublayer: GUID, app_id: *mut FWP_BYTE_BLOB, endpoint: SocketAddr) -> Result<(), String> {
+        let network = IpCidr::new_host(endpoint.ip());
+        let ip = network.first_address();
+        let bits = network.network_length();
+        let mut port = condition(
+            FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, FWP_UINT16,
+            FWP_CONDITION_VALUE0_0 { uint16: endpoint.port() },
+        );
+        match ip {
+            IpAddr::V4(ip) => {
+                let mut range = FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from(ip),
+                    mask: u32::MAX.checked_shl((32 - bits) as u32).unwrap_or(0),
+                };
+                let mut remote = condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK,
+                    FWP_CONDITION_VALUE0_0 { v4AddrMask: &mut range },
+                );
+                let mut app = condition(
+                    FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                );
+                self.add(FWPM_LAYER_ALE_AUTH_CONNECT_V4, sublayer, 15, FWP_ACTION_PERMIT, &mut [remote, port, app])
+            }
+            IpAddr::V6(ip) => {
+                let mut range = FWP_V6_ADDR_AND_MASK { addr: ip.octets(), prefixLength: bits };
+                let mut remote = condition(
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V6_ADDR_MASK,
+                    FWP_CONDITION_VALUE0_0 { v6AddrMask: &mut range },
+                );
+                let mut app = condition(
+                    FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                );
+                self.add(FWPM_LAYER_ALE_AUTH_CONNECT_V6, sublayer, 15, FWP_ACTION_PERMIT, &mut [remote, port, app])
+            }
+        }
+    }
+
     fn add(
         &self,
         layer: GUID,
@@ -552,10 +583,19 @@ mod tests {
     #[ignore = "changes the Windows firewall and requires an administrator"]
     fn firewall_holder_child() {
         let _guard =
-            KillSwitch::install(&loopback_name(), &[]).expect("Could not install firewall");
+            KillSwitch::install(&loopback_name(), &[], &[]).expect("Could not install firewall");
         println!("FOXRAY_FIREWALL_READY");
         std::io::stdout().flush().unwrap();
         std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    #[ignore = "started by the Kill Switch endpoint allow-list test"]
+    fn firewall_endpoint_probe_child() {
+        let ip = std::env::var("FOXRAY_TEST_FIREWALL_IP").unwrap().parse::<Ipv4Addr>().unwrap();
+        let result = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((ip, 443)), Duration::from_secs(3));
+        std::process::exit(i32::from(result.is_err()));
     }
 
     #[test]
@@ -590,7 +630,7 @@ mod tests {
         }
         assert!(child_dns_responds(dns), "DNS protection was not removed");
         {
-            let _guard = KillSwitch::install(&loopback, &[]).expect("Could not install firewall");
+            let _guard = KillSwitch::install(&loopback, &[], &[]).expect("Could not install firewall");
             assert!(
                 !child_can_connect(ip),
                 "The firewall allowed non-Foxray traffic"
@@ -602,9 +642,20 @@ mod tests {
         );
         {
             let bypass = [IpCidr::new_host(ip.into())];
-            let _guard = KillSwitch::install(&loopback, &bypass)
+            let _guard = KillSwitch::install(&loopback, &bypass, &[])
                 .expect("Could not install firewall with bypass");
             assert!(child_can_connect(ip), "The explicit bypass was not honored");
+        }
+        {
+            let endpoint = [std::net::SocketAddr::from((ip, 443))];
+            let _guard = KillSwitch::install(&loopback, &[], &endpoint)
+                .expect("Could not install firewall with a Foxray endpoint allow-list");
+            assert!(!child_can_connect(ip), "A non-Foxray process reached the VPN endpoint");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "firewall::tests::firewall_endpoint_probe_child", "--nocapture"])
+                .env("FOXRAY_TEST_FIREWALL_IP", ip.to_string())
+                .status().expect("Could not run Foxray endpoint probe");
+            assert!(status.success(), "Foxray could not reach its VPN endpoint");
         }
         let mut child = ChildGuard(
             Command::new(std::env::current_exe().unwrap())

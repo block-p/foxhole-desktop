@@ -768,9 +768,16 @@ impl FoxholeApp {
                         );
                         let renewal_addresses = proxy::Proxy::prepare_renewal_addresses(&worker_cancel);
                         let mut bypass = rules.bypass.clone();
-                        for address in alternatives.iter().flat_map(|item| &item.addresses) {
-                            if !bypass.iter().any(|network| network.contains(&address.ip())) {
-                                bypass.push(cidr::IpCidr::new_host(address.ip()));
+                        let mut vpn_endpoints: Vec<std::net::SocketAddr> = Vec::new();
+                        for endpoint in std::iter::once(proxy.upstream)
+                            .chain(alternatives.iter().flat_map(|item| item.addresses.iter().copied()))
+                            .chain(renewal_addresses.iter().flat_map(|(_, addresses)| addresses.iter().copied()))
+                        {
+                            if !vpn_endpoints.contains(&endpoint) {
+                                vpn_endpoints.push(endpoint);
+                            }
+                            if !bypass.iter().any(|network| network.contains(&endpoint.ip())) {
+                                bypass.push(cidr::IpCidr::new_host(endpoint.ip()));
                             }
                         }
                         if worker_cancel.load(Ordering::Relaxed) {
@@ -783,6 +790,7 @@ impl FoxholeApp {
                             rules.kill_switch,
                             &bypass,
                             &rules.bypass,
+                            &vpn_endpoints,
                             &worker_cancel,
                         )?;
                         proxy.set_tunnel_alternatives(alternatives);

@@ -28,6 +28,7 @@ impl Tunnel {
         kill_switch: bool,
         bypass: &[cidr::IpCidr],
         firewall_bypass: &[cidr::IpCidr],
+        vpn_endpoints: &[SocketAddr],
         cancelled: &AtomicBool,
     ) -> Result<(Self, network::PublicIp), String> {
         if !upstream.is_ipv4() {
@@ -99,6 +100,7 @@ impl Tunnel {
             "bypass": bypass,
             "kill_switch": kill_switch,
             "firewall_bypass": firewall_bypass.iter().map(|network| format!("{network:#}")).collect::<Vec<_>>(),
+            "vpn_endpoints": vpn_endpoints.iter().map(ToString::to_string).collect::<Vec<_>>(),
         });
         writeln!(control, "{payload}").map_err(|error| error.to_string())?;
         control.flush().map_err(|error| error.to_string())?;
@@ -436,10 +438,24 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let vpn_endpoints = request["vpn_endpoints"]
+        .as_array()
+        .ok_or("VPN endpoint bypasses were missing.")?
+        .iter()
+        .map(|value| {
+            value.as_str().ok_or("Invalid VPN endpoint bypass")
+                .and_then(|value| value.parse::<SocketAddr>().map_err(|_| "Invalid VPN endpoint bypass"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if vpn_endpoints.iter().any(|endpoint| endpoint.port() == 0 || !endpoint.ip().is_ipv4()
+        || !bypass.iter().any(|route| route.contains(&endpoint.ip())))
+    {
+        return Err("VPN endpoint bypasses did not match the tunnel routes.".into());
+    }
     if firewall_bypass.iter().any(|entry| !bypass.contains(entry)) {
         return Err("Kill Switch bypass does not match the requested routes.".into());
     }
-    let result = run_helper(&mut control, local, bypass, kill_switch, firewall_bypass);
+    let result = run_helper(&mut control, local, bypass, kill_switch, firewall_bypass, vpn_endpoints);
     if let Err(error) = &result {
         let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
         let _ = control.flush();
@@ -453,6 +469,7 @@ fn run_helper(
     bypass: Vec<cidr::IpCidr>,
     kill_switch: bool,
     firewall_bypass: Vec<cidr::IpCidr>,
+    vpn_endpoints: Vec<SocketAddr>,
 ) -> Result<(), String> {
     let _exclusive = TunnelLock::acquire()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -485,7 +502,7 @@ fn run_helper(
         let tun_name = tun::AbstractDevice::tun_name(&*device)
             .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
         let firewall = Some(if kill_switch {
-            crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass)?
+            crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass, &vpn_endpoints)?
         } else {
             crate::firewall::KillSwitch::install_dns_protection(&tun_name)?
         });
