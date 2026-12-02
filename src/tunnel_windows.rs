@@ -50,12 +50,18 @@ impl Tunnel {
         });
 
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut expected_pid = None;
         let mut control = loop {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Connection cancelled.".into());
             }
-            if let Ok(Err(error)) = launch_rx.try_recv() {
-                return Err(error);
+            if expected_pid.is_none() {
+                match launch_rx.try_recv() {
+                    Ok(Ok(pid)) => expected_pid = Some(pid),
+                    Ok(Err(error)) => return Err(error),
+                    Err(mpsc::TryRecvError::Empty) => {},
+                    Err(mpsc::TryRecvError::Disconnected) => return Err("Could not start the Windows tunnel helper.".into()),
+                }
             }
             if Instant::now() >= deadline {
                 return Err("Windows tunnel permission request timed out or was cancelled.".into());
@@ -67,10 +73,14 @@ impl Tunnel {
                         .map_err(|error| error.to_string())?;
                     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
                     let mut supplied = String::new();
-                    if read_limited_line(&mut reader, &mut supplied).is_ok()
-                        && supplied.trim() == token
-                    {
-                        break stream;
+                    if read_limited_line(&mut reader, &mut supplied).is_ok() && supplied.trim() == token {
+                        if expected_pid.is_none() {
+                            expected_pid = Some(launch_rx.recv_timeout(Duration::from_secs(5))
+                                .map_err(|_| "Could not identify the Windows tunnel helper.")??);
+                        }
+                        if peer_process_id(&stream) == expected_pid {
+                            break stream;
+                        }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -216,36 +226,119 @@ pub fn verify_public_ip(interface: &str) -> Result<network::PublicIp, String> {
     crate::http::with_tunnel_interface(index, || network::public_ip(None))
 }
 
-fn launch_elevated_helper(port: u16, token: &str) -> Result<(), String> {
+fn peer_process_id(stream: &TcpStream) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let local = stream.local_addr().ok()?;
+    let peer = stream.peer_addr().ok()?;
+    if local.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
+        || peer.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) { return None; }
+    for _ in 0..10 {
+        let mut size = 0u32;
+        unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0); }
+        if size < 4 || size > 16 * 1024 * 1024 { return None; }
+        let mut table = vec![0u32; (size as usize + 3) / 4];
+        let result = unsafe { GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0) };
+        if result == 0 {
+            let count = table[0] as usize;
+            let capacity = (size as usize).saturating_sub(4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            if count > capacity { return None; }
+            let rows = unsafe { std::slice::from_raw_parts(table.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count) };
+            let loopback = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+            if let Some(row) = rows.iter().find(|row| row.dwLocalAddr == loopback
+                && row.dwRemoteAddr == loopback
+                && u16::from_be(row.dwLocalPort as u16) == peer.port()
+                && u16::from_be(row.dwRemotePort as u16) == local.port()) {
+                return Some(row.dwOwningPid);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    #[ignore = "started by the IPC integration test"]
+    fn peer_child() {
+        let port = std::env::var("FOXRAY_TEST_IPC_PORT").unwrap().parse::<u16>().unwrap();
+        let parent = std::env::var("FOXRAY_TEST_IPC_PARENT").unwrap().parse::<u32>().unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        assert_eq!(peer_process_id(&stream), Some(parent));
+        stream.write_all(b"ok").unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut acknowledgement = [0; 1];
+        stream.read_exact(&mut acknowledgement).unwrap();
+    }
+
+    #[test]
+    #[ignore = "starts a second process to verify Windows IPC ownership"]
+    fn authenticates_both_tcp_peers() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tunnel::ipc_tests::peer_child", "--nocapture"])
+            .env("FOXRAY_TEST_IPC_PORT", listener.local_addr().unwrap().port().to_string())
+            .env("FOXRAY_TEST_IPC_PARENT", std::process::id().to_string())
+            .stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(error) => { let _ = child.kill(); panic!("IPC child did not connect: {error}"); }
+            }
+        };
+        assert_eq!(peer_process_id(&stream), Some(child.id()));
+        assert_ne!(peer_process_id(&stream), Some(std::process::id()));
+        let mut response = [0; 2];
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"ok");
+        stream.write_all(b"!").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+fn launch_elevated_helper(port: u16, token: &str) -> Result<u32, String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::GetProcessId,
+        UI::{Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS}, WindowsAndMessaging::SW_HIDE}};
 
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
     let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let params: Vec<u16> = format!("--tun-helper-ipc {port} {token}\0")
+    let params: Vec<u16> = format!("--tun-helper-ipc {port} {token} {}\0", std::process::id())
         .encode_utf16()
         .collect();
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            exe.as_ptr(),
-            params.as_ptr(),
-            std::ptr::null(),
-            SW_HIDE,
-        )
+    let mut execute = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: exe.as_ptr(),
+        lpParameters: params.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
     };
-    if result as isize <= 32 {
+    if unsafe { ShellExecuteExW(&mut execute) } == 0 || execute.hProcess.is_null() {
         return Err(
             "Windows administrator permission was declined or the helper could not start.".into(),
         );
     }
-    Ok(())
+    let pid = unsafe { GetProcessId(execute.hProcess) };
+    unsafe { CloseHandle(execute.hProcess); }
+    if pid == 0 { return Err("Could not identify the Windows tunnel helper.".into()); }
+    Ok(pid)
 }
 
 pub fn helper(args: Vec<String>) -> Result<(), String> {
-    if args.len() != 2 {
+    if args.len() != 3 {
         return Err("Invalid Windows tunnel helper arguments.".into());
     }
     let port = args[0]
@@ -257,6 +350,8 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
     if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Invalid tunnel control token.".into());
     }
+    let parent_pid = args[2].parse::<u32>().ok().filter(|pid| *pid != 0)
+        .ok_or("Invalid tunnel parent process.")?;
 
     let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -267,6 +362,9 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             Err(_) => return Err("Foxray closed before the tunnel helper connected.".into()),
         }
     };
+    if peer_process_id(&control) != Some(parent_pid) {
+        return Err("Tunnel control peer is not the Foxray parent process.".into());
+    }
     control
         .set_read_timeout(Some(Duration::from_secs(60)))
         .map_err(|error| error.to_string())?;
