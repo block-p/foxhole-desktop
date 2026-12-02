@@ -706,7 +706,7 @@ impl Drop for CleanupLock {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
-                ReleaseMutex(self.0);
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
                 windows_sys::Win32::Foundation::CloseHandle(self.0);
             }
         }
