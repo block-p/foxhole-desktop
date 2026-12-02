@@ -289,6 +289,18 @@ mod tests {
         proxy.disable().unwrap();
         assert_eq!(query(None).unwrap(), original);
 
+        let pac = serde_json::json!({
+            "flags": PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT,
+            "server": "",
+            "bypass": "",
+            "pac": "http://127.0.0.1:19082/proxy.pac",
+        });
+        set(None, &pac).unwrap();
+        let proxy = SystemProxy::enable("127.0.0.1:19080".parse().unwrap()).unwrap();
+        proxy.disable().unwrap();
+        assert_eq!(query(None).unwrap(), pac);
+        set(None, &original).unwrap();
+
         let proxy = SystemProxy::enable("127.0.0.1:19080".parse().unwrap()).unwrap();
         let mut manual = query(None).unwrap();
         manual["server"] = "127.0.0.1:19081".into();

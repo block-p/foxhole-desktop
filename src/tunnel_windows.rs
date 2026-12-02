@@ -551,7 +551,6 @@ fn run_helper(
         let dll_path = extract_wintun()?;
         let journal = dll_path.with_file_name("tunnel-routes-v1.json");
         crate::windows_routes::recover_stale(&journal)?;
-        write_tunnel_marker(&dll_path)?;
         let name = "Foxray";
         let mut config = tun::Configuration::default();
         config
@@ -569,6 +568,7 @@ fn run_helper(
             .map_err(|error| format!("Could not create the Wintun adapter: {error}"))?;
         let tun_name = tun::AbstractDevice::tun_name(&*device)
             .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
+        write_tunnel_marker(&dll_path)?;
         let firewall = Some(if kill_switch {
             crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass, &vpn_endpoints)?
         } else {

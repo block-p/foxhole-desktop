@@ -1101,6 +1101,13 @@ impl FoxholeApp {
             #[cfg(target_os = "windows")]
             if !connection.failed { diagnostics::record(&error); }
             if connection.kill_switch {
+                if error == "Connection lost after repeated reconnect attempts." {
+                    self.connection_error = Some(
+                        "Disconnected after repeated VPN recovery attempts. Check your connection and reconnect.".into(),
+                    );
+                    self.disconnect(cx);
+                    return;
+                }
                 if !connection.failed {
                     self.ip_request += 1;
                     self.ip_busy = false;

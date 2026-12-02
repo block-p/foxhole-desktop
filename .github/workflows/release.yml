@@ -75,6 +75,7 @@ jobs:
           cargo test --locked system_proxy_windows::tests::restores_previous_settings_and_preserves_manual_changes -- --ignored --exact --test-threads=1 --nocapture
           cargo test --locked tunnel::ipc_tests::cleanup_detects_an_active_tunnel_helper -- --exact --test-threads=1 --nocapture
           cargo test --locked tunnel::ipc_tests::authenticates_both_tcp_peers -- --ignored --exact --test-threads=1 --nocapture
+          cargo test --locked windows_routes::tests::routes_clean_up_when_setup_is_dropped -- --ignored --exact --test-threads=1 --nocapture
           cargo test --locked windows_routes::tests::routes_recover_after_forced_exit -- --ignored --exact --test-threads=1 --nocapture
           cargo test --locked firewall::tests::firewall_blocks_and_cleans_up -- --ignored --exact --test-threads=1 --nocapture
       - name: Build and package

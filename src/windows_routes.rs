@@ -331,7 +331,7 @@ impl Routes {
         Ok(())
     }
 
-    pub fn cleanup(mut self) -> Result<(), String> {
+    fn cleanup_inner(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();
         self.entries.retain(|entry| {
             let code = unsafe { DeleteIpForwardEntry2(entry) };
@@ -367,6 +367,16 @@ impl Routes {
                 errors.join(", ")
             ))
         }
+    }
+
+    pub fn cleanup(mut self) -> Result<(), String> {
+        self.cleanup_inner()
+    }
+}
+
+impl Drop for Routes {
+    fn drop(&mut self) {
+        let _ = self.cleanup_inner();
     }
 }
 
@@ -717,6 +727,52 @@ mod tests {
             std::io::stdout().flush().unwrap();
             std::thread::sleep(Duration::from_secs(60));
         });
+    }
+
+    #[test]
+    #[ignore = "temporarily changes Windows routes and requires administrator access"]
+    fn routes_clean_up_when_setup_is_dropped() {
+        let original = best("1.1.1.1".parse().unwrap()).expect("No baseline route");
+        let dir = std::env::temp_dir().join(format!(
+            "foxray-route-drop-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let journal = dir.join("routes.json");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dll = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/wintun/wintun.dll");
+            let mut config = tun::Configuration::default();
+            config
+                .tun_name("FoxrayDropCI")
+                .address(Ipv4Addr::new(172, 31, 255, 2))
+                .destination(Ipv4Addr::new(172, 31, 255, 1))
+                .netmask(Ipv4Addr::new(255, 255, 255, 252))
+                .mtu(1500)
+                .up()
+                .platform_config(|platform| {
+                    platform.wintun_file(dll);
+                });
+            let device = tun::create_as_async(&config).expect("Could not create Wintun test adapter");
+            let name = tun::AbstractDevice::tun_name(&*device).unwrap();
+            let routes = Routes::setup(&name, &[], &[], journal.clone())
+                .expect("Could not set up temporary tunnel routes");
+            assert_ne!(
+                best("1.1.1.1".parse().unwrap()).unwrap().InterfaceIndex,
+                original.InterfaceIndex
+            );
+            drop(routes);
+            assert_eq!(
+                best("1.1.1.1".parse().unwrap()).unwrap().InterfaceIndex,
+                original.InterfaceIndex
+            );
+            assert!(!journal.exists());
+            drop(device);
+        });
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
