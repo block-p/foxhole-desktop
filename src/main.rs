@@ -9,6 +9,9 @@ mod app_vpn;
 mod auth;
 #[cfg(target_os = "linux")]
 mod firewall;
+#[cfg(target_os = "windows")]
+#[path = "firewall_windows.rs"]
+mod firewall;
 mod flags;
 mod guardian;
 mod http;
@@ -740,6 +743,7 @@ impl FoxholeApp {
                                 .collect(),
                             &worker_cancel,
                         );
+                        let renewal_addresses = proxy::Proxy::prepare_renewal_addresses(&worker_cancel);
                         let mut bypass = rules.bypass.clone();
                         for address in alternatives.iter().flat_map(|item| &item.addresses) {
                             if !bypass.iter().any(|network| network.contains(&address.ip())) {
@@ -755,9 +759,11 @@ impl FoxholeApp {
                             proxy.upstream,
                             rules.kill_switch,
                             &bypass,
+                            &rules.bypass,
                             &worker_cancel,
                         )?;
                         proxy.set_tunnel_alternatives(alternatives);
+                        proxy.set_renewal_addresses(renewal_addresses);
                         ip = Some(system_ip);
                         Some(tunnel)
                     } else {
@@ -1063,7 +1069,11 @@ impl FoxholeApp {
                     self.ip_busy = false;
                 }
                 connection.failed = true;
-                self.connection_error = Some(format!("Connection failed. Kill Switch keeps traffic blocked until you disconnect. {error}").into());
+                #[cfg(target_os = "windows")]
+                let message = format!("Connection failed. Firewall protection ends if the tunnel helper is stopped. Disconnect to clear the session. {error}");
+                #[cfg(not(target_os = "windows"))]
+                let message = format!("Connection failed. Kill Switch keeps traffic blocked until you disconnect. {error}");
+                self.connection_error = Some(message.into());
                 self.public_ip = None;
                 self.speeds = (0, 0);
                 cx.notify();
@@ -1309,6 +1319,8 @@ impl FoxholeApp {
             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).whitespace_normal()
                 .child(if cfg!(target_os = "linux") {
                     "Kill Switch works in Tunnel mode on Linux. Explicit bypass rules still apply."
+                } else if cfg!(target_os = "windows") {
+                    "Kill Switch blocks traffic while the tunnel helper runs. Forced termination removes protection. Explicit bypass rules still apply."
                 } else {
                     "A system Kill Switch is unavailable in this desktop build."
                 }))

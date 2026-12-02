@@ -27,11 +27,9 @@ impl Tunnel {
         upstream: SocketAddr,
         kill_switch: bool,
         bypass: &[cidr::IpCidr],
+        firewall_bypass: &[cidr::IpCidr],
         cancelled: &AtomicBool,
     ) -> Result<(Self, network::PublicIp), String> {
-        if kill_switch {
-            return Err("Kill Switch is currently supported on Linux only.".into());
-        }
         if !upstream.is_ipv4() {
             return Err("System tunnel needs an IPv4 Mozilla VPN server endpoint.".into());
         }
@@ -89,6 +87,8 @@ impl Tunnel {
             "local": local.to_string(),
             "upstream": upstream.to_string(),
             "bypass": bypass,
+            "kill_switch": kill_switch,
+            "firewall_bypass": firewall_bypass.iter().map(ToString::to_string).collect::<Vec<_>>(),
         });
         writeln!(control, "{payload}").map_err(|error| error.to_string())?;
         control.flush().map_err(|error| error.to_string())?;
@@ -168,6 +168,10 @@ impl Tunnel {
         let mut response = String::new();
         read_limited_line(&mut reader, &mut response)
             .map_err(|_| "Windows tunnel helper did not confirm route cleanup.".to_owned())?;
+        if response.starts_with("FAILED ") {
+            read_limited_line(&mut reader, &mut response)
+                .map_err(|_| "Windows tunnel helper did not confirm route cleanup.".to_owned())?;
+        }
         if response.trim() == "STOPPED" {
             Ok(())
         } else {
@@ -316,7 +320,27 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
         );
     }
 
-    let result = run_helper(&mut control, local, bypass);
+    let kill_switch = request["kill_switch"]
+        .as_bool()
+        .ok_or("Kill Switch setting was invalid.")?;
+    let firewall_bypass = request["firewall_bypass"]
+        .as_array()
+        .ok_or("Kill Switch bypass rules were invalid.")?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or("Invalid Kill Switch bypass rule")
+                .and_then(|value| {
+                    crate::routing::parse_bypass(value)
+                        .map_err(|_| "Invalid Kill Switch bypass rule")
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if firewall_bypass.iter().any(|entry| !bypass.contains(entry)) {
+        return Err("Kill Switch bypass does not match the requested routes.".into());
+    }
+    let result = run_helper(&mut control, local, bypass, kill_switch, firewall_bypass);
     if let Err(error) = &result {
         let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
         let _ = control.flush();
@@ -328,6 +352,8 @@ fn run_helper(
     control: &mut TcpStream,
     local: SocketAddr,
     bypass: Vec<cidr::IpCidr>,
+    kill_switch: bool,
+    firewall_bypass: Vec<cidr::IpCidr>,
 ) -> Result<(), String> {
     let _exclusive = TunnelLock::acquire()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -359,6 +385,9 @@ fn run_helper(
             .map_err(|error| format!("Could not create the Wintun adapter: {error}"))?;
         let tun_name = tun::AbstractDevice::tun_name(&*device)
             .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
+        let firewall = if kill_switch {
+            Some(crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass)?)
+        } else { None };
         let proxy = ProxyParameters::try_from(format!("socks5://{local}").as_str())
             .map_err(|error| format!("Could not configure the local proxy: {error}"))?;
         let mut args = Args::default();
@@ -391,12 +420,17 @@ fn run_helper(
         let mut proxy = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone()));
         let mut closed = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); });
         let mut route_check = tokio::time::interval(Duration::from_secs(2));
+        let mut manual_stop = false;
         let result = loop {
             tokio::select! {
-                result = &mut proxy => break result.map_err(|error| error.to_string())?.map_err(|error| error.to_string()),
+                result = &mut proxy => {
+                    let result = result.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
+                    break result.and(Err("Tunnel packet processing stopped unexpectedly.".to_owned()));
+                }
                 _ = &mut closed => {
+                    manual_stop = true;
                     stop.cancel();
-                    break proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string());
+                    break proxy.await.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
                 }
                 _ = route_check.tick() => {
                     if let Err(error) = routes.refresh_disconnected_bypasses() {
@@ -407,7 +441,13 @@ fn run_helper(
                 },
             }
         };
+        if result.is_err() && firewall.is_some() && !manual_stop {
+            let _ = writeln!(control, "FAILED Tunnel packet processing stopped");
+            let _ = control.flush();
+            let _ = closed.await;
+        }
         let route_cleanup = routes.cleanup();
+        drop(firewall);
         let _ = std::fs::remove_file(&dll_path);
         result?;
         route_cleanup?;

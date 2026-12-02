@@ -1,0 +1,478 @@
+use cidr::IpCidr;
+use std::{net::IpAddr, os::windows::ffi::OsStrExt, ptr};
+use windows_sys::{
+    Win32::{
+        Foundation::HANDLE,
+        NetworkManagement::{
+            IpHelper::ConvertInterfaceAliasToLuid, Ndis::NET_LUID_LH, WindowsFilteringPlatform::*,
+        },
+        System::Rpc::RPC_C_AUTHN_WINNT,
+    },
+    core::GUID,
+};
+
+fn check(code: u32, context: &str) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{context}: {}",
+            std::io::Error::from_raw_os_error(code as i32)
+        ))
+    }
+}
+
+pub struct KillSwitch {
+    engine: HANDLE,
+}
+impl KillSwitch {
+    pub fn install(interface: &str, bypass: &[IpCidr]) -> Result<Self, String> {
+        let session = FWPM_SESSION0 {
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            ..Default::default()
+        };
+        let mut engine = ptr::null_mut();
+        check(
+            unsafe {
+                FwpmEngineOpen0(
+                    ptr::null(),
+                    RPC_C_AUTHN_WINNT,
+                    ptr::null(),
+                    &session,
+                    &mut engine,
+                )
+            },
+            "Opening the Windows firewall",
+        )?;
+        let guard = Self { engine };
+        check(
+            unsafe { FwpmTransactionBegin0(engine, 0) },
+            "Starting a firewall transaction",
+        )?;
+        let result = guard.configure(interface, bypass);
+        if let Err(error) = result {
+            unsafe {
+                FwpmTransactionAbort0(engine);
+            }
+            return Err(error);
+        }
+        check(
+            unsafe { FwpmTransactionCommit0(engine) },
+            "Activating the Kill Switch",
+        )?;
+        Ok(guard)
+    }
+
+    fn configure(&self, interface: &str, bypass: &[IpCidr]) -> Result<(), String> {
+        let sublayer_key = GUID::from_u128(rand::random::<u128>());
+        let mut name: Vec<u16> = "Foxray VPN Kill Switch"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut sublayer = FWPM_SUBLAYER0 {
+            subLayerKey: sublayer_key,
+            weight: u16::MAX,
+            ..Default::default()
+        };
+        sublayer.displayData.name = name.as_mut_ptr();
+        check(
+            unsafe { FwpmSubLayerAdd0(self.engine, &sublayer, ptr::null_mut()) },
+            "Creating the firewall policy",
+        )?;
+        let alias: Vec<u16> = interface.encode_utf16().chain(Some(0)).collect();
+        let mut luid = NET_LUID_LH::default();
+        check(
+            unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) },
+            "Finding the VPN interface for the firewall",
+        )?;
+        let mut luid_value = unsafe { luid.Value };
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut app_id: *mut FWP_BYTE_BLOB = ptr::null_mut();
+        check(
+            unsafe { FwpmGetAppIdFromFileName0(path.as_ptr(), &mut app_id) },
+            "Identifying Foxray in the firewall",
+        )?;
+        let result = (|| {
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            ] {
+                self.add(layer, sublayer_key, 0, FWP_ACTION_BLOCK, &mut [])?;
+                let mut local = condition(
+                    FWPM_CONDITION_FLAGS,
+                    FWP_MATCH_FLAGS_ALL_SET,
+                    FWP_UINT32,
+                    FWP_CONDITION_VALUE0_0 {
+                        uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+                    },
+                );
+                self.add(
+                    layer,
+                    sublayer_key,
+                    15,
+                    FWP_ACTION_PERMIT,
+                    std::slice::from_mut(&mut local),
+                )?;
+                let mut tun = condition(
+                    FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                    FWP_MATCH_EQUAL,
+                    FWP_UINT64,
+                    FWP_CONDITION_VALUE0_0 {
+                        uint64: &mut luid_value,
+                    },
+                );
+                self.add(
+                    layer,
+                    sublayer_key,
+                    14,
+                    FWP_ACTION_PERMIT,
+                    std::slice::from_mut(&mut tun),
+                )?;
+                let mut app = condition(
+                    FWPM_CONDITION_ALE_APP_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                );
+                self.add(
+                    layer,
+                    sublayer_key,
+                    15,
+                    FWP_ACTION_PERMIT,
+                    std::slice::from_mut(&mut app),
+                )?;
+            }
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            ] {
+                for port in [53u16, 853] {
+                    let mut dns = condition(
+                        FWPM_CONDITION_IP_REMOTE_PORT,
+                        FWP_MATCH_EQUAL,
+                        FWP_UINT16,
+                        FWP_CONDITION_VALUE0_0 { uint16: port },
+                    );
+                    self.add(
+                        layer,
+                        sublayer_key,
+                        13,
+                        FWP_ACTION_BLOCK,
+                        std::slice::from_mut(&mut dns),
+                    )?;
+                }
+            }
+            for network in bypass {
+                self.allow_bypass(sublayer_key, *network)?;
+            }
+            for (layer, local_port, remote_port) in [
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, 68u16, 67u16),
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, 546u16, 547u16),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, 68u16, 67u16),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, 546u16, 547u16),
+            ] {
+                let mut filters = [
+                    condition(
+                        FWPM_CONDITION_IP_PROTOCOL,
+                        FWP_MATCH_EQUAL,
+                        FWP_UINT8,
+                        FWP_CONDITION_VALUE0_0 { uint8: 17 },
+                    ),
+                    condition(
+                        FWPM_CONDITION_IP_LOCAL_PORT,
+                        FWP_MATCH_EQUAL,
+                        FWP_UINT16,
+                        FWP_CONDITION_VALUE0_0 { uint16: local_port },
+                    ),
+                    condition(
+                        FWPM_CONDITION_IP_REMOTE_PORT,
+                        FWP_MATCH_EQUAL,
+                        FWP_UINT16,
+                        FWP_CONDITION_VALUE0_0 {
+                            uint16: remote_port,
+                        },
+                    ),
+                ];
+                self.add(layer, sublayer_key, 15, FWP_ACTION_PERMIT, &mut filters)?;
+            }
+            Ok(())
+        })();
+        unsafe {
+            FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast());
+        }
+        result
+    }
+
+    fn allow_bypass(&self, sublayer: GUID, network: IpCidr) -> Result<(), String> {
+        let text = network.to_string();
+        let (ip, bits) = text.split_once('/').ok_or("Invalid firewall bypass")?;
+        let ip: IpAddr = ip.parse().map_err(|_| "Invalid firewall bypass")?;
+        let bits: u8 = bits.parse().map_err(|_| "Invalid firewall bypass")?;
+        match ip {
+            IpAddr::V4(ip) => {
+                let mut range = FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from(ip),
+                    mask: u32::MAX.checked_shl((32 - bits) as u32).unwrap_or(0),
+                };
+                for layer in [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                ] {
+                    let mut condition = condition(
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        FWP_MATCH_EQUAL,
+                        FWP_V4_ADDR_MASK,
+                        FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut range,
+                        },
+                    );
+                    self.add(
+                        layer,
+                        sublayer,
+                        12,
+                        FWP_ACTION_PERMIT,
+                        std::slice::from_mut(&mut condition),
+                    )?;
+                }
+            }
+            IpAddr::V6(ip) => {
+                let mut range = FWP_V6_ADDR_AND_MASK {
+                    addr: ip.octets(),
+                    prefixLength: bits,
+                };
+                for layer in [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                ] {
+                    let mut condition = condition(
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        FWP_MATCH_EQUAL,
+                        FWP_V6_ADDR_MASK,
+                        FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut range,
+                        },
+                    );
+                    self.add(
+                        layer,
+                        sublayer,
+                        12,
+                        FWP_ACTION_PERMIT,
+                        std::slice::from_mut(&mut condition),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add(
+        &self,
+        layer: GUID,
+        sublayer: GUID,
+        weight: u8,
+        action: FWP_ACTION_TYPE,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+    ) -> Result<(), String> {
+        let mut name: Vec<u16> = "Foxray VPN Kill Switch"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut filter = FWPM_FILTER0 {
+            layerKey: layer,
+            subLayerKey: sublayer,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_VALUE0_0 { uint8: weight },
+            },
+            numFilterConditions: conditions.len() as u32,
+            filterCondition: if conditions.is_empty() {
+                ptr::null_mut()
+            } else {
+                conditions.as_mut_ptr()
+            },
+            action: FWPM_ACTION0 {
+                r#type: action,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        filter.displayData.name = name.as_mut_ptr();
+        check(
+            unsafe { FwpmFilterAdd0(self.engine, &filter, ptr::null_mut(), ptr::null_mut()) },
+            "Installing a Kill Switch rule",
+        )
+    }
+}
+impl Drop for KillSwitch {
+    fn drop(&mut self) {
+        unsafe {
+            FwpmEngineClose0(self.engine);
+        }
+    }
+}
+fn condition(
+    field: GUID,
+    operation: FWP_MATCH_TYPE,
+    kind: FWP_DATA_TYPE,
+    value: FWP_CONDITION_VALUE0_0,
+) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: operation,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: kind,
+            Anonymous: value,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{Ipv4Addr, ToSocketAddrs},
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
+    };
+
+    fn loopback_name() -> String {
+        let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        assert_eq!(unsafe { GetIfTable2(&mut table) }, 0);
+        assert!(!table.is_null());
+        let entries = unsafe {
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+        };
+        let result = entries
+            .iter()
+            .find(|row| row.Type == IF_TYPE_SOFTWARE_LOOPBACK)
+            .map(|row| {
+                let end = row
+                    .Alias
+                    .iter()
+                    .position(|ch| *ch == 0)
+                    .unwrap_or(row.Alias.len());
+                String::from_utf16_lossy(&row.Alias[..end])
+            });
+        unsafe {
+            FreeMibTable(table.cast());
+        }
+        result.expect("No loopback adapter")
+    }
+
+    fn child_can_connect(ip: Ipv4Addr) -> bool {
+        let script = format!(
+            "$c = [System.Net.Sockets.TcpClient]::new(); try {{ $t = $c.ConnectAsync('{ip}', 443); if ($t.Wait(4000) -and $c.Connected) {{ exit 0 }} }} catch {{ }} finally {{ $c.Dispose() }}; exit 1"
+        );
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("Could not run connectivity probe")
+            .success()
+    }
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the Windows firewall and requires an administrator"]
+    fn firewall_holder_child() {
+        let _guard =
+            KillSwitch::install(&loopback_name(), &[]).expect("Could not install firewall");
+        println!("FOXRAY_FIREWALL_READY");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    #[ignore = "changes the Windows firewall and requires an administrator"]
+    fn firewall_blocks_and_cleans_up() {
+        let ip = ("github.com", 443)
+            .to_socket_addrs()
+            .unwrap()
+            .find_map(|address| match address.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                _ => None,
+            })
+            .expect("No IPv4 address for github.com");
+        assert!(
+            child_can_connect(ip),
+            "The test runner has no baseline IPv4 connectivity"
+        );
+        let loopback = loopback_name();
+        {
+            let _guard = KillSwitch::install(&loopback, &[]).expect("Could not install firewall");
+            assert!(
+                !child_can_connect(ip),
+                "The firewall allowed non-Foxray traffic"
+            );
+        }
+        assert!(
+            child_can_connect(ip),
+            "Network did not return after firewall cleanup"
+        );
+        {
+            let bypass = [IpCidr::new_host(ip.into())];
+            let _guard = KillSwitch::install(&loopback, &bypass)
+                .expect("Could not install firewall with bypass");
+            assert!(child_can_connect(ip), "The explicit bypass was not honored");
+        }
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "firewall::tests::firewall_holder_child",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let ready = BufReader::new(stdout)
+                .lines()
+                .any(|line| line.is_ok_and(|line| line.contains("FOXRAY_FIREWALL_READY")));
+            let _ = tx.send(ready);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30)),
+            Ok(true),
+            "Firewall holder did not start"
+        );
+        assert!(
+            !child_can_connect(ip),
+            "The helper firewall did not block traffic"
+        );
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let mut restored = false;
+        for _ in 0..5 {
+            if child_can_connect(ip) {
+                restored = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(
+            restored,
+            "Network did not return after forced helper termination"
+        );
+    }
+}

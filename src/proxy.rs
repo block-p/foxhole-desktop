@@ -190,6 +190,8 @@ impl Proxy {
                 name,
             }),
             alternatives: RwLock::new(Vec::new()),
+            #[cfg(target_os = "windows")]
+            renewal_addresses: RwLock::new(Vec::new()),
             rules,
             tls,
             udp_tls,
@@ -259,7 +261,10 @@ impl Proxy {
     }
 
     #[cfg(target_os = "windows")]
-    pub fn prepare_tunnel_alternatives(servers: Vec<Server>, cancelled: &AtomicBool) -> Vec<Alternative> {
+    pub fn prepare_tunnel_alternatives(
+        servers: Vec<Server>,
+        cancelled: &AtomicBool,
+    ) -> Vec<Alternative> {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -317,6 +322,48 @@ impl Proxy {
         *self.state.alternatives.write().unwrap() = alternatives;
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn prepare_renewal_addresses(cancelled: &AtomicBool) -> Vec<(String, Vec<SocketAddr>)> {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return Vec::new();
+        };
+        let resolved = runtime.block_on(async {
+            let mut tasks = JoinSet::new();
+            for host in ["api.accounts.firefox.com", "vpn.mozilla.org"] {
+                tasks.spawn(async move {
+                    let addresses = tokio::net::lookup_host((host, 443)).await.ok()?
+                        .filter(|address| match address.ip() {
+                            IpAddr::V4(ip) => !ip.is_private() && !ip.is_loopback()
+                                && !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
+                                && crate::routing::parse_bypass(&format!("{ip}/32")).is_ok(),
+                            IpAddr::V6(_) => false,
+                        }).take(4).collect::<Vec<_>>();
+                    (!addresses.is_empty()).then_some((host.to_owned(), addresses))
+                });
+            }
+            let mut resolved = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(6), async {
+                while !tasks.is_empty() && !cancelled.load(Ordering::Relaxed) {
+                    tokio::select! {
+                        result = tasks.join_next() => if let Some(Ok(Some(item))) = result { resolved.push(item); },
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+                    }
+                }
+            }).await;
+            resolved
+        });
+        runtime.shutdown_background();
+        resolved
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn set_renewal_addresses(&self, addresses: Vec<(String, Vec<SocketAddr>)>) {
+        *self.state.renewal_addresses.write().unwrap() = addresses;
+    }
+
     pub fn stop_and_wait(mut self) {
         self.stop.take();
         let _ = self.worker.join();
@@ -354,6 +401,8 @@ pub(crate) struct Upstream {
     pub(crate) rules: Rules,
     pub(crate) endpoint: RwLock<Endpoint>,
     alternatives: RwLock<Vec<Alternative>>,
+    #[cfg(target_os = "windows")]
+    renewal_addresses: RwLock<Vec<(String, Vec<SocketAddr>)>>,
     tls: TlsConnector,
     pub(crate) pass: RwLock<Pass>,
     pub(crate) traffic: Arc<Traffic>,
@@ -376,11 +425,14 @@ async fn run(
     let mut next_renewal = Instant::now();
     let mut next_probe = Instant::now() + Duration::from_secs(30);
     let mut retry = Duration::from_secs(2);
+    #[cfg(target_os = "windows")]
+    let mut renewal_attempt = 0usize;
     let mut failed_probes = 0;
     let mut next_alternative = 0usize;
     let mut recovering_since: Option<Instant> = None;
     #[cfg(target_os = "windows")]
-    let mut last_route = crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
+    let mut last_route =
+        crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
     #[cfg(target_os = "windows")]
     let mut route_changed = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -450,18 +502,26 @@ async fn run(
                 {
                     let account = account.clone();
                     let via_proxy = local_proxy.filter(|_| expires > now && !recovering.load(Ordering::Relaxed));
+                    #[cfg(target_os = "windows")]
+                    let renewal_addresses = upstream.renewal_addresses.read().unwrap().iter()
+                        .filter_map(|(host, addresses)| addresses.get(renewal_attempt % addresses.len().max(1)).map(|address| (host.clone(), *address)))
+                        .collect::<Vec<_>>();
                     renewal.spawn_blocking(move || {
-                        if let Some(proxy) = via_proxy {
+                        let renew = || if let Some(proxy) = via_proxy {
                             crate::http::with_renewal_proxy(proxy, || auth::request_vpn_token(&account))
                                 .or_else(|_| auth::request_vpn_token(&account))
-                        } else {
-                            auth::request_vpn_token(&account)
-                        }
+                        } else { auth::request_vpn_token(&account) };
+                        #[cfg(target_os = "windows")]
+                        { crate::http::with_renewal_addresses(renewal_addresses, renew) }
+                        #[cfg(not(target_os = "windows"))]
+                        { renew() }
                     });
                 }
             }
             result = renewal.join_next(), if !renewal.is_empty() => {
                 if let Some(Ok(Ok(pass))) = result {
+                    #[cfg(target_os = "windows")]
+                    { renewal_attempt = 0; }
                     *upstream.pass.write().unwrap() = pass;
                     retry = Duration::from_secs(2);
                     next_renewal = Instant::now() + retry;
@@ -469,6 +529,8 @@ async fn run(
                         next_probe = Instant::now();
                     }
                 } else {
+                    #[cfg(target_os = "windows")]
+                    { renewal_attempt = renewal_attempt.wrapping_add(1); }
                     next_renewal = Instant::now() + retry;
                     retry = (retry * 2).min(Duration::from_secs(60));
                 }
@@ -615,7 +677,9 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
 }
 
 fn parse_http_proxy_head(head: &[u8]) -> io::Result<(String, Option<Vec<u8>>)> {
-    let line_end = head.windows(2).position(|bytes| bytes == b"\r\n")
+    let line_end = head
+        .windows(2)
+        .position(|bytes| bytes == b"\r\n")
         .ok_or_else(|| io::Error::other("Invalid HTTP request line"))?;
     let line = std::str::from_utf8(&head[..line_end]).map_err(io::Error::other)?;
     let mut fields = line.split_ascii_whitespace();

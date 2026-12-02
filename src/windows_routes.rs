@@ -545,6 +545,10 @@ fn physical_default() -> Option<MIB_IPFORWARD_ROW2> {
     chosen
 }
 
+pub fn physical_interface() -> Option<u32> {
+    physical_default().map(|route| route.InterfaceIndex)
+}
+
 pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
     let route = best(ip).ok()?;
     let gateway = match unsafe { route.NextHop.si_family } {

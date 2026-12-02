@@ -2,6 +2,28 @@ use std::net::SocketAddr;
 
 thread_local! {
     static RENEWAL_PROXY: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
+    #[cfg(target_os = "windows")]
+    static RENEWAL_ADDRESSES: std::cell::RefCell<Vec<(String, SocketAddr)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_os = "windows")]
+pub fn with_renewal_addresses<T>(
+    addresses: Vec<(String, SocketAddr)>,
+    action: impl FnOnce() -> T,
+) -> T {
+    RENEWAL_ADDRESSES.with(|slot| {
+        struct Restore<'a>(
+            &'a std::cell::RefCell<Vec<(String, SocketAddr)>>,
+            Vec<(String, SocketAddr)>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.replace(std::mem::take(&mut self.1));
+            }
+        }
+        let _restore = Restore(slot, slot.replace(addresses));
+        action()
+    })
 }
 
 pub fn with_renewal_proxy<T>(proxy: SocketAddr, action: impl FnOnce() -> T) -> T {
@@ -80,6 +102,15 @@ fn request(
     }
     let host = url.host_str().ok_or("HTTPS address has no host.")?;
     let port = url.port().unwrap_or(443);
+    #[cfg(target_os = "windows")]
+    let renewal_address = RENEWAL_ADDRESSES.with(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|(name, address)| name == host && address.port() == port)
+            .map(|(_, address)| *address)
+    });
+    #[cfg(target_os = "windows")]
+    let address = address.or(renewal_address);
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_owned(),
@@ -147,6 +178,21 @@ fn request(
                     if address.port() != port {
                         return Err(std::io::Error::other("HTTPS port mismatch."));
                     }
+                    #[cfg(target_os = "windows")]
+                    if renewal_address == Some(address) {
+                        use std::os::windows::io::AsRawSocket;
+                        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+                        let interface = crate::windows_routes::physical_interface()
+                            .ok_or_else(|| std::io::Error::other("No active physical network interface."))?;
+                        let socket = tokio::net::TcpSocket::new_v4()?;
+                        let index = interface.to_be();
+                        let result = unsafe { setsockopt(socket.as_raw_socket() as usize, IPPROTO_IP, IP_UNICAST_IF, (&index as *const u32).cast(), 4) };
+                        if result != 0 { return Err(std::io::Error::last_os_error()); }
+                        socket.connect(address).await?
+                    } else {
+                        TcpStream::connect(address).await?
+                    }
+                    #[cfg(not(target_os = "windows"))]
                     TcpStream::connect(address).await?
                 } else {
                     TcpStream::connect((host, port)).await?
