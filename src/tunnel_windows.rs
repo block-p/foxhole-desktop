@@ -269,11 +269,12 @@ mod ipc_tests {
 
     #[test]
     fn cleanup_detects_an_active_tunnel_helper() {
-        assert!(!CleanupLock::helper_active().unwrap());
+        let is_active = || std::thread::spawn(CleanupLock::helper_active).join().unwrap().unwrap();
+        assert!(!is_active());
         let lock = TunnelLock::acquire().unwrap();
-        assert!(CleanupLock::helper_active().unwrap());
+        assert!(is_active());
         drop(lock);
-        assert!(!CleanupLock::helper_active().unwrap());
+        assert!(!is_active());
     }
 
     #[test]
@@ -690,7 +691,7 @@ impl CleanupLock {
                 CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SetLastError, WAIT_ABANDONED,
                 WAIT_OBJECT_0,
             },
-            System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+            System::Threading::{CreateMutexW, WaitForSingleObject},
         };
         let name: Vec<u16> = "Global\\FoxrayTunnelSession".encode_utf16().chain(Some(0)).collect();
         unsafe { SetLastError(0) };
