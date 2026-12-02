@@ -527,10 +527,12 @@ mod tests {
             .success()
     }
 
-    fn child_can_send_dns() -> bool {
-        let script = "$s = [System.Net.Sockets.Socket]::new('InterNetwork','Dgram','Udp'); try { $s.Connect('1.1.1.1',53); [void]$s.Send([byte[]](0)); exit 0 } catch { exit 1 } finally { $s.Dispose() }";
+    fn child_dns_responds(server: Ipv4Addr) -> bool {
+        // A successful UDP send does not prove that a firewall passed the packet.
+        // Send a DNS query and wait for an actual reply with the same transaction ID.
+        let script = format!("$c = [System.Net.Sockets.UdpClient]::new(); try {{ $c.Client.ReceiveTimeout = 3000; $c.Connect('{server}',53); $q = [byte[]](18,52,1,0,0,1,0,0,0,0,0,0,7,101,120,97,109,112,108,101,3,99,111,109,0,0,1,0,1); [void]$c.Send($q,$q.Length); $peer = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any,0); $r = $c.Receive([ref]$peer); if ($r.Length -ge 12 -and $r[0] -eq 18 -and $r[1] -eq 52) {{ exit 0 }}; exit 1 }} catch {{ exit 1 }} finally {{ $c.Dispose() }}");
         Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -572,14 +574,21 @@ mod tests {
             "The test runner has no baseline IPv4 connectivity"
         );
         let loopback = loopback_name();
-        assert!(child_can_send_dns(), "The runner cannot send a baseline DNS packet");
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses }"])
+            .output().expect("Could not find DNS servers");
+        let dns_servers = String::from_utf8_lossy(&output.stdout);
+        let dns = dns_servers.lines().filter_map(|line| line.trim().parse::<Ipv4Addr>().ok())
+            .chain([Ipv4Addr::new(1, 1, 1, 1)])
+            .find(|server| !server.is_loopback() && child_dns_responds(*server))
+            .expect("No DNS server replied before installing protection");
         {
             let _guard = KillSwitch::install_dns_protection(&loopback)
                 .expect("Could not install DNS protection");
-            assert!(!child_can_send_dns(), "DNS escaped the VPN interface");
+            assert!(!child_dns_responds(dns), "DNS escaped the VPN interface");
             assert!(child_can_connect(ip), "DNS protection blocked unrelated traffic");
         }
-        assert!(child_can_send_dns(), "DNS protection was not removed");
+        assert!(child_dns_responds(dns), "DNS protection was not removed");
         {
             let _guard = KillSwitch::install(&loopback, &[]).expect("Could not install firewall");
             assert!(
