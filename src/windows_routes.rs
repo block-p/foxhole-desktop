@@ -65,6 +65,7 @@ fn best(ip: IpAddr) -> Result<MIB_IPFORWARD_ROW2, String> {
 pub struct Routes {
     entries: Vec<MIB_IPFORWARD_ROW2>,
     ipv6: Option<MIB_UNICASTIPADDRESS_ROW>,
+    bypass_count: usize,
 }
 impl Routes {
     pub fn setup(name: &str, bypass: &[IpCidr]) -> Result<Self, String> {
@@ -96,6 +97,7 @@ impl Routes {
         let mut result = Self {
             entries: Vec::new(),
             ipv6: None,
+            bypass_count: 0,
         };
         for (ip, bits, route) in original {
             // An existing route with this prefix already covers the bypass.
@@ -112,6 +114,7 @@ impl Routes {
             item.Metric = 1;
             result.add(item)?;
         }
+        result.bypass_count = result.entries.len();
         let mut ipv6 = MIB_UNICASTIPADDRESS_ROW::default();
         unsafe { InitializeUnicastIpAddressEntry(&mut ipv6) };
         ipv6.InterfaceLuid = luid;
@@ -176,6 +179,34 @@ impl Routes {
         Ok(())
     }
 
+    pub fn refresh_disconnected_bypasses(&mut self) {
+        let Some(default) = physical_default() else { return; };
+        for index in 0..self.bypass_count {
+            let old = self.entries[index];
+            if unsafe { old.DestinationPrefix.Prefix.si_family } != AF_INET
+                || interface_connected(old.InterfaceIndex)
+            {
+                continue;
+            }
+            let mut candidate = MIB_IPFORWARD_ROW2::default();
+            let mut source = SOCKADDR_INET::default();
+            if unsafe { GetBestRoute2(&default.InterfaceLuid, default.InterfaceIndex, ptr::null(), &old.DestinationPrefix.Prefix, 0, &mut candidate, &mut source) } != 0 {
+                continue;
+            }
+            let mut replacement = MIB_IPFORWARD_ROW2::default();
+            unsafe { InitializeIpForwardEntry(&mut replacement) };
+            replacement.InterfaceLuid = candidate.InterfaceLuid;
+            replacement.InterfaceIndex = candidate.InterfaceIndex;
+            replacement.NextHop = candidate.NextHop;
+            replacement.DestinationPrefix = old.DestinationPrefix;
+            replacement.Metric = 1;
+            if unsafe { CreateIpForwardEntry2(&replacement) } != 0 { continue; }
+            let removed = unsafe { DeleteIpForwardEntry2(&old) };
+            self.entries[index] = replacement;
+            if !matches!(removed, 0 | 2 | 1168) { self.entries.push(old); }
+        }
+    }
+
     pub fn cleanup(mut self) -> Result<(), String> {
         let mut errors = Vec::new();
         self.entries.retain(|entry| {
@@ -210,6 +241,42 @@ impl Routes {
             ))
         }
     }
+}
+
+fn interface_row(index: u32) -> Option<MIB_IPINTERFACE_ROW> {
+    let mut row = MIB_IPINTERFACE_ROW::default();
+    unsafe { InitializeIpInterfaceEntry(&mut row) };
+    row.Family = AF_INET;
+    row.InterfaceIndex = index;
+    (unsafe { GetIpInterfaceEntry(&mut row) } == 0).then_some(row)
+}
+
+fn interface_connected(index: u32) -> bool {
+    interface_row(index).is_some_and(|row| row.Connected)
+}
+
+fn physical_default() -> Option<MIB_IPFORWARD_ROW2> {
+    let mut table = ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != 0 || table.is_null() { return None; }
+    let count = unsafe { (*table).NumEntries } as usize;
+    let entries = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+    let mut chosen = None;
+    let mut best_metric = u64::MAX;
+    for route in entries {
+        if route.DestinationPrefix.PrefixLength != 0 { continue; }
+        if let Some(interface) = interface_row(route.InterfaceIndex).filter(|row| row.Connected) {
+            let metric = u64::from(route.Metric) + u64::from(interface.Metric);
+            if metric < best_metric { best_metric = metric; chosen = Some(*route); }
+        }
+    }
+    unsafe { FreeMibTable(table.cast()); }
+    chosen
+}
+
+pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, u32)> {
+    let route = best(ip).ok()?;
+    if unsafe { route.NextHop.si_family } != AF_INET { return None; }
+    Some((route.InterfaceIndex, unsafe { route.NextHop.Ipv4.sin_addr.S_un.S_addr }))
 }
 impl Drop for Routes {
     fn drop(&mut self) {

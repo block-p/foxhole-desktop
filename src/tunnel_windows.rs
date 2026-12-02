@@ -351,7 +351,7 @@ fn run_helper(
         args.setup = false;
         args.bypass.clear();
 
-        let routes = crate::windows_routes::Routes::setup(&tun_name, &bypass)?;
+        let mut routes = crate::windows_routes::Routes::setup(&tun_name, &bypass)?;
 
         control
             .set_read_timeout(None)
@@ -370,11 +370,16 @@ fn run_helper(
             let _ = closed_tx.send(());
         });
         let mut proxy = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone()));
-        let result = tokio::select! {
-            result = &mut proxy => result.map_err(|error| error.to_string())?.map_err(|error| error.to_string()),
-            _ = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); }) => {
-                stop.cancel();
-                proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+        let mut closed = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); });
+        let mut route_check = tokio::time::interval(Duration::from_secs(2));
+        let result = loop {
+            tokio::select! {
+                result = &mut proxy => break result.map_err(|error| error.to_string())?.map_err(|error| error.to_string()),
+                _ = &mut closed => {
+                    stop.cancel();
+                    break proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string());
+                }
+                _ = route_check.tick() => routes.refresh_disconnected_bypasses(),
             }
         };
         let route_cleanup = routes.cleanup();

@@ -379,6 +379,10 @@ async fn run(
     let mut failed_probes = 0;
     let mut next_alternative = 0usize;
     let mut recovering_since: Option<Instant> = None;
+    #[cfg(target_os = "windows")]
+    let mut last_route = crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
+    #[cfg(target_os = "windows")]
+    let mut route_changed = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -386,6 +390,15 @@ async fn run(
             _ = &mut stop => break,
             _ = tick.tick() => {
                 let now = Instant::now();
+                #[cfg(target_os = "windows")]
+                {
+                    let route = crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
+                    if route != last_route {
+                        last_route = route;
+                        next_probe = now;
+                        route_changed = !health.is_empty();
+                    }
+                }
                 if recovering.load(Ordering::Relaxed) {
                     let started = *recovering_since.get_or_insert(now);
                     if now.duration_since(started) >= Duration::from_secs(180) {
@@ -471,6 +484,11 @@ async fn run(
                         clients.abort_all();
                     }
                     next_probe = Instant::now() + Duration::from_secs(2_u64.pow(failed_probes).min(60));
+                }
+                #[cfg(target_os = "windows")]
+                if route_changed {
+                    next_probe = Instant::now();
+                    route_changed = false;
                 }
             }
             connection = listener.accept(), if clients.len() < 256 => {
