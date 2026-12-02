@@ -592,14 +592,7 @@ pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
 }
 impl Drop for Routes {
     fn drop(&mut self) {
-        self.entries
-            .retain(|entry| !matches!(unsafe { DeleteIpForwardEntry2(entry) }, 0 | 2 | 1168));
-        if let Some(ipv6) = self.ipv6 {
-            if matches!(unsafe { DeleteUnicastIpAddressEntry(&ipv6) }, 0 | 2 | 1168) {
-                self.ipv6 = None;
-            }
-        }
-        let _ = self.save_journal();
+        let _ = self.cleanup_inner();
     }
 }
 

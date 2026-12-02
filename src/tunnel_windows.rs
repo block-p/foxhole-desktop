@@ -642,7 +642,10 @@ fn run_helper(
         }
         let route_cleanup = routes.cleanup();
         let firewall_cleanup = if route_cleanup.is_ok() {
-            firewall.map(crate::firewall::KillSwitch::disable).transpose()
+            firewall
+                .map(crate::firewall::KillSwitch::disable)
+                .transpose()
+                .map(|_| ())
         } else {
             firewall.map(crate::firewall::KillSwitch::leave_policy_installed);
             Ok(())
