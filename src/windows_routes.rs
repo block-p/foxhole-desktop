@@ -590,12 +590,6 @@ pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
     };
     Some((route.InterfaceIndex, gateway))
 }
-impl Drop for Routes {
-    fn drop(&mut self) {
-        let _ = self.cleanup_inner();
-    }
-}
-
 pub fn interface_index(name: &str) -> Result<u32, String> {
     let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let mut luid = NET_LUID_LH::default();
