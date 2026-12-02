@@ -268,6 +268,15 @@ mod ipc_tests {
     use std::process::{Command, Stdio};
 
     #[test]
+    fn cleanup_detects_an_active_tunnel_helper() {
+        assert!(!CleanupLock::helper_active().unwrap());
+        let lock = TunnelLock::acquire().unwrap();
+        assert!(CleanupLock::helper_active().unwrap());
+        drop(lock);
+        assert!(!CleanupLock::helper_active().unwrap());
+    }
+
+    #[test]
     #[ignore = "started by the IPC integration test"]
     fn peer_child() {
         let port = std::env::var("FOXRAY_TEST_IPC_PORT").unwrap().parse::<u16>().unwrap();
@@ -724,7 +733,7 @@ impl TunnelLock {
             .chain(Some(0))
             .collect();
         unsafe { SetLastError(0) };
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
         if handle.is_null() {
             return Err(format!(
                 "Could not lock the Windows tunnel: {}",
@@ -741,7 +750,10 @@ impl TunnelLock {
 
 impl Drop for TunnelLock {
     fn drop(&mut self) {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 
