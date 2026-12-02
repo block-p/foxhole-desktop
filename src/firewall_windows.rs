@@ -536,6 +536,13 @@ fn sublayer_key() -> GUID {
     GUID::from_u128(0xf0263a22_5f68_4e53_9bef_9ce66894c93b)
 }
 
+fn same_guid(left: &GUID, right: &GUID) -> bool {
+    left.data1 == right.data1
+        && left.data2 == right.data2
+        && left.data3 == right.data3
+        && left.data4 == right.data4
+}
+
 pub fn cleanup_stale() -> Result<(), String> {
     let session = FWPM_SESSION0::default();
     let mut engine = ptr::null_mut();
@@ -575,7 +582,7 @@ fn cleanup_static_policy_objects(engine: HANDLE) -> Result<(), String> {
         let mut failure = None;
         for entry in entries {
             let filter = unsafe { &**entry };
-            if filter.providerKey.is_null() || unsafe { *filter.providerKey } != provider {
+            if filter.providerKey.is_null() || !same_guid(unsafe { &*filter.providerKey }, &provider) {
                 continue;
             }
             let status = unsafe { FwpmFilterDeleteByKey0(engine, &filter.filterKey) };
