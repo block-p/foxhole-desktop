@@ -652,7 +652,9 @@ impl CleanupLock {
     fn helper_active() -> Result<bool, String> {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
-            System::Threading::{OpenMutexW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE},
+            System::Threading::{
+                OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
+            },
         };
         let name: Vec<u16> = "Global\\FoxrayTunnelSession".encode_utf16().chain(Some(0)).collect();
         let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
@@ -663,7 +665,7 @@ impl CleanupLock {
         }
         let waited = unsafe { WaitForSingleObject(mutex, 0) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
-            unsafe { windows_sys::Win32::Foundation::ReleaseMutex(mutex) };
+            unsafe { ReleaseMutex(mutex) };
         }
         unsafe { CloseHandle(mutex) };
         match waited {
@@ -676,10 +678,10 @@ impl CleanupLock {
     fn acquire() -> Result<Self, String> {
         use windows_sys::Win32::{
             Foundation::{
-                CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, ReleaseMutex, SetLastError,
-                WAIT_ABANDONED, WAIT_OBJECT_0,
+                CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SetLastError, WAIT_ABANDONED,
+                WAIT_OBJECT_0,
             },
-            System::Threading::{CreateMutexW, WaitForSingleObject},
+            System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
         };
         let name: Vec<u16> = "Global\\FoxrayTunnelSession".encode_utf16().chain(Some(0)).collect();
         unsafe { SetLastError(0) };
@@ -705,7 +707,7 @@ impl Drop for CleanupLock {
         if !self.0.is_null() {
             unsafe {
                 ReleaseMutex(self.0);
-                CloseHandle(self.0);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
             }
         }
     }
