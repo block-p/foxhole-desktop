@@ -386,7 +386,9 @@ impl Routes {
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        let _ = self.cleanup_inner();
+        if let Err(error) = self.cleanup_inner() {
+            eprintln!("Foxray route cleanup failed: {error}");
+        }
     }
 }
 
@@ -777,14 +779,29 @@ mod tests {
             let original_route_present = entries
                 .iter()
                 .any(|entry| route_record(entry).ok() == route_record(&original).ok());
+            let remaining_tunnel_routes: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.InterfaceIndex == tunnel_index)
+                .filter_map(|entry| route_record(entry).ok())
+                .collect();
             unsafe { FreeMibTable(table.cast()) };
             assert!(original_route_present, "The original route was removed");
+            assert!(
+                !journal.exists(),
+                "Route cleanup left a recovery journal: {}",
+                fs::read_to_string(&journal).unwrap_or_default()
+            );
+            assert!(
+                remaining_tunnel_routes
+                    .iter()
+                    .all(|route| route["prefix"].as_u64() == Some(30)),
+                "Foxray routes remained after cleanup: {remaining_tunnel_routes:?}"
+            );
             assert_ne!(
                 best("1.1.1.1".parse().unwrap()).unwrap().InterfaceIndex,
                 tunnel_index,
                 "A Foxray route remained active after cleanup"
             );
-            assert!(!journal.exists());
             drop(device);
         });
         let _ = fs::remove_dir_all(dir);
