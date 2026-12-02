@@ -83,12 +83,6 @@ impl Routes {
         user_bypass: &[IpCidr],
         journal: PathBuf,
     ) -> Result<Self, String> {
-        let mut original = Vec::new();
-        for network in bypass {
-            let ip = network.first_address();
-            let bits = network.network_length();
-            original.push((ip, bits, best(ip)?));
-        }
         let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let mut luid = NET_LUID_LH::default();
         status(
@@ -101,6 +95,12 @@ impl Routes {
             "Finding the Wintun interface index",
         )?;
         remove_legacy_default_route(tunnel_index, gateway)?;
+        let mut original = Vec::new();
+        for network in bypass {
+            let ip = network.first_address();
+            let bits = network.network_length();
+            original.push((ip, bits, best(ip)?));
+        }
         let mut guid = windows_sys::core::GUID::from_u128(0);
         status(
             unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) },
@@ -797,7 +797,7 @@ mod tests {
     #[test]
     #[ignore = "temporarily changes Windows routes and requires administrator access"]
     fn routes_clean_up_when_setup_is_dropped() {
-        let original = best("1.1.1.1".parse().unwrap()).expect("No baseline route");
+        let original = best("8.8.8.8".parse().unwrap()).expect("No baseline route");
         let dir =
             std::env::temp_dir().join(format!("foxray-route-drop-{:016x}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
@@ -823,10 +823,11 @@ mod tests {
                 tun::create_as_async(&config).expect("Could not create Wintun test adapter");
             let name = tun::AbstractDevice::tun_name(&*device).unwrap();
             let tunnel_index = interface_index(&name).unwrap();
+            let bypass = ["8.8.8.8/32".parse::<IpCidr>().unwrap()];
             let routes = Routes::setup(
                 &name,
                 Ipv4Addr::new(172, 31, 255, 1).into(),
-                &[],
+                &bypass,
                 &[],
                 journal.clone(),
             )
@@ -834,6 +835,11 @@ mod tests {
             assert_ne!(
                 best("1.1.1.1".parse().unwrap()).unwrap().InterfaceIndex,
                 original.InterfaceIndex
+            );
+            assert_eq!(
+                best("8.8.8.8".parse().unwrap()).unwrap().InterfaceIndex,
+                original.InterfaceIndex,
+                "The VPN endpoint bypass was captured from the stale Wintun route"
             );
             drop(routes);
             let mut table = ptr::null_mut();
