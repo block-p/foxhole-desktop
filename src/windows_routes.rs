@@ -559,6 +559,10 @@ pub fn physical_interface() -> Option<u32> {
     physical_default().map(|route| route.InterfaceIndex)
 }
 
+pub fn physical_fingerprint() -> Option<(u32, u32)> {
+    physical_default().map(default_identity)
+}
+
 fn default_identity(route: MIB_IPFORWARD_ROW2) -> (u32, u32) {
     (route.InterfaceIndex, unsafe { route.NextHop.Ipv4.sin_addr.S_un.S_addr })
 }

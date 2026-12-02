@@ -482,8 +482,10 @@ async fn run(
     let mut next_alternative = 0usize;
     let mut recovering_since: Option<Instant> = None;
     #[cfg(target_os = "windows")]
-    let mut last_route =
-        crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
+    let mut last_route = (
+        crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip()),
+        crate::windows_routes::physical_fingerprint(),
+    );
     #[cfg(target_os = "windows")]
     let mut route_changed = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -502,10 +504,14 @@ async fn run(
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    let route = crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip());
+                    let route = (
+                        crate::windows_routes::route_fingerprint(upstream.endpoint.read().unwrap().address.ip()),
+                        crate::windows_routes::physical_fingerprint(),
+                    );
                     if route != last_route {
                         last_route = route;
                         next_probe = now;
+                        next_renewal = now;
                         route_changed = !health.is_empty();
                     }
                 }
