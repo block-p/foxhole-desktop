@@ -17,24 +17,29 @@ fn path() -> Result<PathBuf, String> {
 }
 
 fn connections() -> Result<Vec<Option<String>>, String> {
-    let mut list = vec![RASCONNW::default()];
-    list[0].dwSize = size_of::<RASCONNW>() as u32;
-    let mut bytes = size_of::<RASCONNW>() as u32;
-    let mut count = 0u32;
-    let mut result = unsafe { RasEnumConnectionsW(list.as_mut_ptr(), &mut bytes, &mut count) };
-    if result == 603 {
-        let n = (bytes as usize + size_of::<RASCONNW>() - 1) / size_of::<RASCONNW>();
-        list = vec![RASCONNW::default(); n];
-        list[0].dwSize = size_of::<RASCONNW>() as u32;
-        result = unsafe { RasEnumConnectionsW(list.as_mut_ptr(), &mut bytes, &mut count) };
-    }
-    if result != 0 {
-        return Err(format!(
-            "Could not enumerate active network connections: {result}"
-        ));
-    }
+    let entry_size = size_of::<RASCONNW>();
+    let mut capacity = 1usize;
+    let (list, count) = loop {
+        let mut list = vec![RASCONNW::default(); capacity];
+        for connection in &mut list {
+            connection.dwSize = entry_size as u32;
+        }
+        let mut bytes = (entry_size * capacity) as u32;
+        let mut count = 0u32;
+        let result = unsafe { RasEnumConnectionsW(list.as_mut_ptr(), &mut bytes, &mut count) };
+        if result == 0 {
+            break (list, count as usize);
+        }
+        if result != 603 {
+            return Err(format!(
+                "Could not enumerate active network connections: {result}"
+            ));
+        }
+        let required = (bytes as usize).div_ceil(entry_size);
+        capacity = required.max(capacity.saturating_add(1));
+    };
     let mut names = vec![None];
-    for connection in list.into_iter().take(count as usize) {
+    for connection in list.into_iter().take(count) {
         let name = connection.szEntryName;
         let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
         let name = String::from_utf16_lossy(&name[..end]);
