@@ -488,6 +488,8 @@ async fn run(
     );
     #[cfg(target_os = "windows")]
     let mut route_changed = false;
+    #[cfg(target_os = "windows")]
+    let mut renewal_route_changed = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -513,6 +515,7 @@ async fn run(
                         next_probe = now;
                         next_renewal = now;
                         route_changed = !health.is_empty();
+                        renewal_route_changed |= !renewal.is_empty();
                     }
                 }
                 if recovering.load(Ordering::Relaxed) && !login_required.load(Ordering::Acquire) {
@@ -601,6 +604,13 @@ async fn run(
                     { renewal_attempt = renewal_attempt.wrapping_add(1); }
                     next_renewal = Instant::now() + retry;
                     retry = (retry * 2).min(Duration::from_secs(60));
+                }
+                #[cfg(target_os = "windows")]
+                if renewal_route_changed {
+                    renewal_route_changed = false;
+                    if !login_required.load(Ordering::Acquire) {
+                        next_renewal = Instant::now();
+                    }
                 }
             }
             result = health.join_next(), if !health.is_empty() => {
