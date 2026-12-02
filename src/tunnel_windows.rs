@@ -401,7 +401,7 @@ fn run_helper(
         args.setup = false;
         args.bypass.clear();
 
-        let mut routes = crate::windows_routes::Routes::setup(&tun_name, &bypass, journal)?;
+        let mut routes = crate::windows_routes::Routes::setup(&tun_name, &bypass, &firewall_bypass, journal)?;
 
         control
             .set_read_timeout(None)

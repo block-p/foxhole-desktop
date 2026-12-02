@@ -70,10 +70,13 @@ pub struct Routes {
     entries: Vec<MIB_IPFORWARD_ROW2>,
     ipv6: Option<MIB_UNICASTIPADDRESS_ROW>,
     bypass_count: usize,
+    server_routes: Vec<bool>,
+    default_route: Option<(u32, u32)>,
+    network_changed: bool,
     journal: PathBuf,
 }
 impl Routes {
-    pub fn setup(name: &str, bypass: &[IpCidr], journal: PathBuf) -> Result<Self, String> {
+    pub fn setup(name: &str, bypass: &[IpCidr], user_bypass: &[IpCidr], journal: PathBuf) -> Result<Self, String> {
         let mut original = Vec::new();
         for network in bypass {
             let ip = network.first_address();
@@ -100,6 +103,9 @@ impl Routes {
             entries: Vec::new(),
             ipv6: None,
             bypass_count: 0,
+            server_routes: Vec::new(),
+            default_route: physical_default().map(default_identity),
+            network_changed: false,
             journal,
         };
         for (ip, bits, route) in original {
@@ -116,6 +122,7 @@ impl Routes {
             item.DestinationPrefix.PrefixLength = bits;
             item.Metric = 1;
             result.add(item)?;
+            result.server_routes.push(bits == 32 && !user_bypass.iter().any(|entry| entry.contains(&ip)));
         }
         result.bypass_count = result.entries.len();
         let mut ipv6 = MIB_UNICASTIPADDRESS_ROW::default();
@@ -254,10 +261,16 @@ impl Routes {
         let Some(default) = physical_default() else {
             return Ok(());
         };
+        let current_default = Some(default_identity(default));
+        if self.default_route != current_default {
+            self.default_route = current_default;
+            self.network_changed = true;
+        }
         for index in 0..self.bypass_count {
             let old = self.entries[index];
             if unsafe { old.DestinationPrefix.Prefix.si_family } != AF_INET
-                || interface_connected(old.InterfaceIndex)
+                || (interface_connected(old.InterfaceIndex)
+                    && !(self.network_changed && self.server_routes[index]))
             {
                 continue;
             }
@@ -274,6 +287,11 @@ impl Routes {
                     &mut source,
                 )
             } != 0
+            {
+                continue;
+            }
+            if old.InterfaceIndex == candidate.InterfaceIndex
+                && unsafe { old.NextHop.Ipv4.sin_addr.S_un.S_addr == candidate.NextHop.Ipv4.sin_addr.S_un.S_addr }
             {
                 continue;
             }
@@ -541,6 +559,10 @@ pub fn physical_interface() -> Option<u32> {
     physical_default().map(|route| route.InterfaceIndex)
 }
 
+fn default_identity(route: MIB_IPFORWARD_ROW2) -> (u32, u32) {
+    (route.InterfaceIndex, unsafe { route.NextHop.Ipv4.sin_addr.S_un.S_addr })
+}
+
 pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
     let route = best(ip).ok()?;
     let gateway = match unsafe { route.NextHop.si_family } {
@@ -679,8 +701,9 @@ mod tests {
                 tun::create_as_async(&config).expect("Could not create Wintun test adapter");
             let name = tun::AbstractDevice::tun_name(&*device).unwrap();
             let bypass = ["8.8.8.8/32".parse::<IpCidr>().unwrap()];
-            let _routes =
-                Routes::setup(&name, &bypass, journal).expect("Could not set up test routes");
+            let mut routes =
+                Routes::setup(&name, &bypass, &[], journal).expect("Could not set up test routes");
+            routes.refresh_disconnected_bypasses().expect("Could not check physical routes");
             println!("FOXRAY_ROUTES_READY");
             std::io::stdout().flush().unwrap();
             std::thread::sleep(Duration::from_secs(60));
