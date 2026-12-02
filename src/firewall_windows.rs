@@ -27,6 +27,14 @@ pub struct KillSwitch {
 }
 impl KillSwitch {
     pub fn install(interface: &str, bypass: &[IpCidr]) -> Result<Self, String> {
+        Self::install_policy(interface, bypass, true)
+    }
+
+    pub fn install_dns_protection(interface: &str) -> Result<Self, String> {
+        Self::install_policy(interface, &[], false)
+    }
+
+    fn install_policy(interface: &str, bypass: &[IpCidr], block_all: bool) -> Result<Self, String> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
             ..Default::default()
@@ -49,7 +57,7 @@ impl KillSwitch {
             unsafe { FwpmTransactionBegin0(engine, 0) },
             "Starting a firewall transaction",
         )?;
-        let result = guard.configure(interface, bypass);
+        let result = guard.configure(interface, bypass, block_all);
         if let Err(error) = result {
             unsafe {
                 FwpmTransactionAbort0(engine);
@@ -58,12 +66,12 @@ impl KillSwitch {
         }
         check(
             unsafe { FwpmTransactionCommit0(engine) },
-            "Activating the Kill Switch",
+            "Activating the Windows VPN firewall policy",
         )?;
         Ok(guard)
     }
 
-    fn configure(&self, interface: &str, bypass: &[IpCidr]) -> Result<(), String> {
+    fn configure(&self, interface: &str, bypass: &[IpCidr], block_all: bool) -> Result<(), String> {
         let sublayer_key = GUID::from_u128(rand::random::<u128>());
         let mut name: Vec<u16> = "Foxray VPN Kill Switch"
             .encode_utf16()
@@ -94,6 +102,29 @@ impl KillSwitch {
             "Identifying Foxray in the firewall",
         )?;
         let result = (|| {
+            if !block_all {
+                for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
+                    for port in [53u16, 853] {
+                        let port_condition = || condition(
+                            FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, FWP_UINT16,
+                            FWP_CONDITION_VALUE0_0 { uint16: port },
+                        );
+                        self.add(layer, sublayer_key, 0, FWP_ACTION_BLOCK, &mut [port_condition()])?;
+                        for exception in [
+                            condition(FWPM_CONDITION_FLAGS, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT32,
+                                FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK }),
+                            condition(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_MATCH_EQUAL, FWP_UINT64,
+                                FWP_CONDITION_VALUE0_0 { uint64: &mut luid_value }),
+                            condition(FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE,
+                                FWP_CONDITION_VALUE0_0 { byteBlob: app_id }),
+                        ] {
+                            self.add(layer, sublayer_key, 15, FWP_ACTION_PERMIT,
+                                &mut [port_condition(), exception])?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
@@ -496,6 +527,17 @@ mod tests {
             .success()
     }
 
+    fn child_can_send_dns() -> bool {
+        let script = "$s = [System.Net.Sockets.Socket]::new('InterNetwork','Dgram','Udp'); try { $s.Connect('1.1.1.1',53); [void]$s.Send([byte[]](0)); exit 0 } catch { exit 1 } finally { $s.Dispose() }";
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("Could not run DNS connectivity probe")
+            .success()
+    }
+
     struct ChildGuard(Child);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -530,6 +572,14 @@ mod tests {
             "The test runner has no baseline IPv4 connectivity"
         );
         let loopback = loopback_name();
+        assert!(child_can_send_dns(), "The runner cannot send a baseline DNS packet");
+        {
+            let _guard = KillSwitch::install_dns_protection(&loopback)
+                .expect("Could not install DNS protection");
+            assert!(!child_can_send_dns(), "DNS escaped the VPN interface");
+            assert!(child_can_connect(ip), "DNS protection blocked unrelated traffic");
+        }
+        assert!(child_can_send_dns(), "DNS protection was not removed");
         {
             let _guard = KillSwitch::install(&loopback, &[]).expect("Could not install firewall");
             assert!(

@@ -385,9 +385,11 @@ fn run_helper(
             .map_err(|error| format!("Could not create the Wintun adapter: {error}"))?;
         let tun_name = tun::AbstractDevice::tun_name(&*device)
             .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
-        let firewall = if kill_switch {
-            Some(crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass)?)
-        } else { None };
+        let firewall = Some(if kill_switch {
+            crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass)?
+        } else {
+            crate::firewall::KillSwitch::install_dns_protection(&tun_name)?
+        });
         let proxy = ProxyParameters::try_from(format!("socks5://{local}").as_str())
             .map_err(|error| format!("Could not configure the local proxy: {error}"))?;
         let mut args = Args::default();
