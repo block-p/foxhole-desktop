@@ -78,6 +78,7 @@ pub struct Routes {
 impl Routes {
     pub fn setup(
         name: &str,
+        gateway: IpAddr,
         bypass: &[IpCidr],
         user_bypass: &[IpCidr],
         journal: PathBuf,
@@ -99,6 +100,7 @@ impl Routes {
             unsafe { ConvertInterfaceLuidToIndex(&luid, &mut tunnel_index) },
             "Finding the Wintun interface index",
         )?;
+        remove_legacy_default_route(tunnel_index, gateway)?;
         let mut guid = windows_sys::core::GUID::from_u128(0);
         status(
             unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) },
@@ -390,6 +392,39 @@ impl Drop for Routes {
             eprintln!("Foxray route cleanup failed: {error}");
         }
     }
+}
+
+fn remove_legacy_default_route(interface_index: u32, gateway: IpAddr) -> Result<(), String> {
+    let mut table = ptr::null_mut();
+    status(
+        unsafe { GetIpForwardTable2(AF_INET, &mut table) },
+        "Reading routes for the Foxray adapter",
+    )?;
+    let count = unsafe { (*table).NumEntries } as usize;
+    let entries = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+    let stale: Vec<_> = entries
+        .iter()
+        .filter(|route| {
+            route.InterfaceIndex == interface_index
+                && route.DestinationPrefix.PrefixLength == 0
+                && address(route.DestinationPrefix.Prefix)
+                    .is_ok_and(|(destination, _)| destination.is_unspecified())
+                && address(route.NextHop).is_ok_and(|(next_hop, _)| next_hop == gateway)
+        })
+        .copied()
+        .collect();
+    unsafe { FreeMibTable(table.cast()) };
+
+    for route in stale {
+        let code = unsafe { DeleteIpForwardEntry2(&route) };
+        if !matches!(code, 0 | 2 | 1168) {
+            return Err(format!(
+                "Removing a stale Foxray default route: {}",
+                std::io::Error::from_raw_os_error(code as i32)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn address(value: SOCKADDR_INET) -> Result<(IpAddr, u32), String> {
@@ -710,7 +745,6 @@ mod tests {
             config
                 .tun_name("FoxrayCI")
                 .address(Ipv4Addr::new(172, 31, 255, 2))
-                .destination(Ipv4Addr::new(172, 31, 255, 1))
                 .netmask(Ipv4Addr::new(255, 255, 255, 252))
                 .mtu(1500)
                 .up()
@@ -721,8 +755,14 @@ mod tests {
                 tun::create_as_async(&config).expect("Could not create Wintun test adapter");
             let name = tun::AbstractDevice::tun_name(&*device).unwrap();
             let bypass = ["8.8.8.8/32".parse::<IpCidr>().unwrap()];
-            let mut routes =
-                Routes::setup(&name, &bypass, &[], journal).expect("Could not set up test routes");
+            let mut routes = Routes::setup(
+                &name,
+                Ipv4Addr::new(172, 31, 255, 1).into(),
+                &bypass,
+                &[],
+                journal,
+            )
+            .expect("Could not set up test routes");
             routes
                 .refresh_disconnected_bypasses()
                 .expect("Could not check physical routes");
@@ -761,8 +801,14 @@ mod tests {
                 tun::create_as_async(&config).expect("Could not create Wintun test adapter");
             let name = tun::AbstractDevice::tun_name(&*device).unwrap();
             let tunnel_index = interface_index(&name).unwrap();
-            let routes = Routes::setup(&name, &[], &[], journal.clone())
-                .expect("Could not set up temporary tunnel routes");
+            let routes = Routes::setup(
+                &name,
+                Ipv4Addr::new(172, 31, 255, 1).into(),
+                &[],
+                &[],
+                journal.clone(),
+            )
+            .expect("Could not set up temporary tunnel routes");
             assert_ne!(
                 best("1.1.1.1".parse().unwrap()).unwrap().InterfaceIndex,
                 original.InterfaceIndex
@@ -794,7 +840,7 @@ mod tests {
             assert!(
                 remaining_tunnel_routes
                     .iter()
-                    .all(|route| route["prefix"].as_u64() == Some(30)),
+                    .all(|route| !matches!(route["prefix"].as_u64(), Some(0 | 1))),
                 "Foxray routes remained after cleanup: {remaining_tunnel_routes:?}"
             );
             assert_ne!(

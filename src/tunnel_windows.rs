@@ -560,7 +560,6 @@ fn run_helper(
         config
             .tun_name(name)
             .address(address)
-            .destination(gateway)
             .netmask(netmask)
             .mtu(1500)
             .up()
@@ -589,7 +588,13 @@ fn run_helper(
         args.setup = false;
         args.bypass.clear();
 
-        let mut routes = crate::windows_routes::Routes::setup(&tun_name, &bypass, &firewall_bypass, journal)?;
+        let mut routes = crate::windows_routes::Routes::setup(
+            &tun_name,
+            gateway,
+            &bypass,
+            &firewall_bypass,
+            journal,
+        )?;
 
         control
             .set_read_timeout(None)
