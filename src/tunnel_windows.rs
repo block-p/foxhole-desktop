@@ -2,8 +2,7 @@ use crate::network;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    process::Command,
-    sync::mpsc,
+    sync::{mpsc, atomic::{AtomicBool, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +24,7 @@ impl Tunnel {
         upstream: SocketAddr,
         kill_switch: bool,
         bypass: &[cidr::IpCidr],
+        cancelled: &AtomicBool,
     ) -> Result<(Self, network::PublicIp), String> {
         if kill_switch {
             return Err("Kill Switch is currently supported on Linux only.".into());
@@ -42,17 +42,25 @@ impl Tunnel {
             .map_err(|error| error.to_string())?
             .port();
         let token = format!("{:032x}", rand::random::<u128>());
-        launch_elevated_helper(port, &token)?;
+        let launch_token = token.clone();
+        let (launch_tx, launch_rx) = mpsc::sync_channel(1);
+        thread::spawn(move || { let _ = launch_tx.send(launch_elevated_helper(port, &launch_token)); });
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut control = loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Connection cancelled.".into());
+            }
+            if let Ok(Err(error)) = launch_rx.try_recv() {
+                return Err(error);
+            }
             if Instant::now() >= deadline {
                 return Err("Windows tunnel permission request timed out or was cancelled.".into());
             }
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(60)))
+                        .set_read_timeout(Some(Duration::from_secs(1)))
                         .map_err(|error| error.to_string())?;
                     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
                     let mut supplied = String::new();
@@ -80,11 +88,22 @@ impl Tunnel {
         writeln!(control, "{payload}").map_err(|error| error.to_string())?;
         control.flush().map_err(|error| error.to_string())?;
 
-        let mut reader = BufReader::new(control.try_clone().map_err(|e| e.to_string())?);
-        let mut response = String::new();
-        read_limited_line(&mut reader, &mut response).map_err(|_| {
-            "Windows system tunnel did not respond. Check the administrator prompt.".to_owned()
-        })?;
+        control.set_read_timeout(Some(Duration::from_millis(250))).map_err(|e| e.to_string())?;
+        let mut response = Vec::new();
+        while !response.ends_with(b"\n") {
+            if cancelled.load(Ordering::Relaxed) { return Err("Connection cancelled.".into()); }
+            if Instant::now() >= deadline || response.len() >= 16_384 {
+                return Err("Windows system tunnel did not respond. Check the administrator prompt.".into());
+            }
+            let mut byte = [0u8; 1];
+            match control.read(&mut byte) {
+                Ok(0) => return Err("Windows system tunnel stopped during startup.".into()),
+                Ok(_) => response.push(byte[0]),
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {},
+                Err(error) => return Err(format!("Windows system tunnel failed: {error}")),
+            }
+        }
+        let response = String::from_utf8(response).map_err(|_| "Invalid Windows tunnel response.")?;
         let response = response.trim();
         let name = response
             .strip_prefix("READY ")
@@ -171,7 +190,8 @@ impl Drop for Tunnel {
     }
 }
 
-pub fn verify_public_ip(_interface: &str) -> Result<network::PublicIp, String> {
+pub fn verify_public_ip(interface: &str) -> Result<network::PublicIp, String> {
+    crate::windows_routes::verify(interface)?;
     network::public_ip(None)
 }
 
@@ -299,7 +319,6 @@ fn run_helper(
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        use tproxy_config::TproxyArgs;
         let gateway: IpAddr = TUN_GATEWAY.into();
         let address: IpAddr = TUN_ADDRESS.into();
         let netmask: IpAddr = TUN_NETMASK.into();
@@ -321,15 +340,6 @@ fn run_helper(
             .map_err(|error| format!("Could not create the Wintun adapter: {error}"))?;
         let tun_name = tun::AbstractDevice::tun_name(&*device)
             .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
-        let routes = TproxyArgs::new()
-            .tun_name(&tun_name)
-            .tun_ip(address)
-            .tun_netmask(netmask)
-            .tun_gateway(gateway)
-            .tun_dns(gateway)
-            .proxy_addr(local)
-            .bypass_ips(&bypass)
-            .ipv6_default_route(true);
         let proxy = ProxyParameters::try_from(format!("socks5://{local}").as_str())
             .map_err(|error| format!("Could not configure the local proxy: {error}"))?;
         let mut args = Args::default();
@@ -341,13 +351,7 @@ fn run_helper(
         args.setup = false;
         args.bypass.clear();
 
-        let state = tproxy_config::tproxy_setup(&routes)
-            .await
-            .map_err(|error| format!("Could not configure Windows routes and DNS: {error}"))?;
-        if let Err(error) = add_ipv6_default_route(&tun_name) {
-            let _ = tproxy_config::tproxy_remove(Some(state)).await;
-            return Err(error);
-        }
+        let routes = crate::windows_routes::Routes::setup(&tun_name, &bypass)?;
 
         control
             .set_read_timeout(None)
@@ -373,11 +377,9 @@ fn run_helper(
                 proxy.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
             }
         };
-        let ipv6_cleanup = remove_ipv6_default_route(&tun_name);
-        let route_cleanup = tproxy_config::tproxy_remove(Some(state)).await.map_err(|error| error.to_string());
+        let route_cleanup = routes.cleanup();
         let _ = std::fs::remove_file(&dll_path);
         result?;
-        ipv6_cleanup?;
         route_cleanup?;
         let _ = writeln!(control, "STOPPED");
         let _ = control.flush();
@@ -385,62 +387,17 @@ fn run_helper(
     })
 }
 
-fn add_ipv6_default_route(adapter: &str) -> Result<(), String> {
-    let alias = powershell_quote(adapter);
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $a=Get-NetAdapter -Name '{alias}' -ErrorAction Stop | Select-Object -First 1; Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -InterfaceMetric 1 -ErrorAction Stop; New-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $a.ifIndex -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null; $r=Get-NetRoute -DestinationPrefix '::/0' -AddressFamily IPv6 | Sort-Object {{ $_.RouteMetric + $_.InterfaceMetric }} | Select-Object -First 1; if ($r.InterfaceIndex -ne $a.ifIndex) {{ throw 'IPv6 default route did not select the tunnel adapter.' }}"
-    );
-    run_powershell(&script)
-        .map(|_| ())
-        .map_err(|error| format!("Could not route IPv6 through Wintun: {error}"))
-}
-
-fn remove_ipv6_default_route(adapter: &str) -> Result<(), String> {
-    let alias = powershell_quote(adapter);
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $a=Get-NetAdapter -Name '{alias}' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($a) {{ Remove-NetRoute -DestinationPrefix '::/0' -InterfaceIndex $a.ifIndex -NextHop '::' -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue }}"
-    );
-    run_powershell(&script)
-        .map(|_| ())
-        .map_err(|error| format!("Could not restore the IPv6 route: {error}"))
-}
-
-fn run_powershell(script: &str) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    let output = Command::new("powershell.exe")
-        .creation_flags(0x08000000)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .output()
-        .map_err(|error| format!("Could not run Windows network configuration: {error}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    } else {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(if message.is_empty() {
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        } else {
-            message
-        })
-    }
-}
-
-fn powershell_quote(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
 fn extract_wintun() -> Result<std::path::PathBuf, String> {
     use std::io::ErrorKind;
-    let mut dir = std::env::var_os("ProgramData")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    dir.push("Foxhole");
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err("Could not find the Windows system directory for Wintun.".into());
+    }
+    let mut dir = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    dir.push("Foxray");
     std::fs::create_dir_all(&dir).map_err(|error| format!("Could not prepare Wintun: {error}"))?;
     let path = dir.join("wintun-0.14.1.dll");
     match std::fs::OpenOptions::new()

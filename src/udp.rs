@@ -177,10 +177,11 @@ async fn open(
     host: &str,
     port: u16,
 ) -> io::Result<(AbortOnDrop, h2::SendStream<Bytes>, h2::RecvStream)> {
-    let socket = TcpStream::connect(upstream.address).await?;
+    let endpoint = upstream.endpoint.read().unwrap().clone();
+    let socket = TcpStream::connect(endpoint.address).await?;
     let tls = upstream
         .udp_tls
-        .connect(upstream.name.clone(), socket)
+        .connect(endpoint.name.clone(), socket)
         .await?;
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(io::Error::other("The VPN server did not negotiate HTTP/2"));
@@ -199,8 +200,8 @@ async fn open(
     let host = percent_encoding::utf8_percent_encode(host, HOST_ENCODING);
     let uri = format!(
         "https://{}:{}/.well-known/masque/udp/{host}/{port}/",
-        upstream.name.to_str(),
-        upstream.address.port()
+        endpoint.name.to_str(),
+        endpoint.address.port()
     );
     let token = {
         let pass = upstream.pass.read().unwrap();

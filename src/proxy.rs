@@ -80,6 +80,7 @@ pub struct Proxy {
     pub local: SocketAddr,
     pub upstream: SocketAddr,
     pub traffic: Arc<Traffic>,
+    state: Arc<Upstream>,
     pub initial_ip: Option<network::PublicIp>,
     recovering: Arc<AtomicBool>,
     failure: Arc<RwLock<Option<String>>>,
@@ -184,24 +185,28 @@ impl Proxy {
         let health_hosts = ["example.com", "www.mozilla.org"]
             .map(|host| (host, rules.proxy_path(host) == Path::Vpn));
         let state = Arc::new(Upstream {
-            address: upstream,
+            endpoint: RwLock::new(Endpoint {
+                address: upstream,
+                name,
+            }),
+            alternatives: RwLock::new(Vec::new()),
             rules,
             tls,
             udp_tls,
             udp_limit: Arc::new(tokio::sync::Semaphore::new(96)),
-            name,
             pass: RwLock::new(pass),
             traffic: traffic.clone(),
         });
         let worker_failure = failure.clone();
         let recovering = Arc::new(AtomicBool::new(false));
         let worker_recovering = recovering.clone();
+        let worker_state = state.clone();
         let worker = thread::Builder::new()
             .name("foxhole-proxy".into())
             .spawn(move || {
                 rt.block_on(run(
                     listener,
-                    state,
+                    worker_state,
                     account,
                     stop_rx,
                     worker_failure,
@@ -215,6 +220,7 @@ impl Proxy {
             local,
             upstream,
             traffic,
+            state,
             initial_ip: None,
             failure,
             recovering,
@@ -242,6 +248,75 @@ impl Proxy {
         (self.local, self.ip_routes)
     }
 
+    pub fn set_alternatives(&self, alternatives: Vec<Server>) {
+        *self.state.alternatives.write().unwrap() = alternatives
+            .into_iter()
+            .map(|server| Alternative {
+                server,
+                addresses: Vec::new(),
+            })
+            .collect();
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn prepare_tunnel_alternatives(servers: Vec<Server>, cancelled: &AtomicBool) -> Vec<Alternative> {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return Vec::new();
+        };
+        let resolved = runtime.block_on(async {
+            let mut tasks = JoinSet::new();
+            for server in servers
+                .into_iter()
+                .filter(|server| server.hostname.ends_with(".fastly-masque.net"))
+                .take(32)
+            {
+                tasks.spawn(async move {
+                    let addresses =
+                        tokio::net::lookup_host((server.hostname.as_str(), server.port))
+                            .await
+                            .ok()?
+                            .filter(|address| match address.ip() {
+                                IpAddr::V4(ip) => {
+                                    !ip.is_private()
+                                        && !ip.is_loopback()
+                                        && !ip.is_link_local()
+                                        && !ip.is_unspecified()
+                                        && !ip.is_multicast()
+                                        && crate::routing::parse_bypass(&format!("{ip}/32")).is_ok()
+                                }
+                                IpAddr::V6(_) => false,
+                            })
+                            .take(4)
+                            .collect::<Vec<_>>();
+                    (!addresses.is_empty()).then_some(Alternative { server, addresses })
+                });
+            }
+            let mut resolved = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(6), async {
+                while !tasks.is_empty() && !cancelled.load(Ordering::Relaxed) {
+                    tokio::select! {
+                        result = tasks.join_next() => {
+                            if let Some(Ok(Some(item))) = result { resolved.push(item); }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
+            })
+            .await;
+            resolved
+        });
+        runtime.shutdown_background();
+        resolved
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn set_tunnel_alternatives(&self, alternatives: Vec<Alternative>) {
+        *self.state.alternatives.write().unwrap() = alternatives;
+    }
+
     pub fn stop_and_wait(mut self) {
         self.stop.take();
         let _ = self.worker.join();
@@ -263,11 +338,23 @@ fn root_certificates() -> RootCertStore {
     roots
 }
 
+#[derive(Clone)]
+pub(crate) struct Endpoint {
+    pub(crate) address: SocketAddr,
+    pub(crate) name: ServerName<'static>,
+}
+
+#[derive(Clone)]
+pub struct Alternative {
+    server: Server,
+    pub addresses: Vec<SocketAddr>,
+}
+
 pub(crate) struct Upstream {
     pub(crate) rules: Rules,
-    pub(crate) address: SocketAddr,
+    pub(crate) endpoint: RwLock<Endpoint>,
+    alternatives: RwLock<Vec<Alternative>>,
     tls: TlsConnector,
-    pub(crate) name: ServerName<'static>,
     pub(crate) pass: RwLock<Pass>,
     pub(crate) traffic: Arc<Traffic>,
     pub(crate) udp_tls: TlsConnector,
@@ -290,6 +377,8 @@ async fn run(
     let mut next_probe = Instant::now() + Duration::from_secs(30);
     let mut retry = Duration::from_secs(2);
     let mut failed_probes = 0;
+    let mut next_alternative = 0usize;
+    let mut recovering_since: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -297,6 +386,15 @@ async fn run(
             _ = &mut stop => break,
             _ = tick.tick() => {
                 let now = Instant::now();
+                if recovering.load(Ordering::Relaxed) {
+                    let started = *recovering_since.get_or_insert(now);
+                    if now.duration_since(started) >= Duration::from_secs(180) {
+                        *failure.write().unwrap() = Some("Connection lost after repeated reconnect attempts.".into());
+                        break;
+                    }
+                } else {
+                    recovering_since = None;
+                }
                 let expires = upstream.pass.read().unwrap().expires;
                 if expires <= now {
                     if !recovering.swap(true, Ordering::Relaxed) {
@@ -304,7 +402,35 @@ async fn run(
                     }
                 } else if now >= next_probe && health.is_empty() {
                     let upstream = upstream.clone();
-                    health.spawn(async move { probe(&upstream).await });
+                    let is_recovering = recovering.load(Ordering::Relaxed);
+                    let alternatives = upstream.alternatives.read().unwrap().clone();
+                    let candidate = if is_recovering && !alternatives.is_empty() {
+                        let candidate = alternatives[next_alternative % alternatives.len()].clone();
+                        next_alternative = next_alternative.wrapping_add(1);
+                        Some(candidate)
+                    } else { None };
+                    health.spawn(async move {
+                        let current = upstream.endpoint.read().unwrap().clone();
+                        if probe(&upstream, &current).await { return true; }
+                        let Some(candidate) = candidate else { return false; };
+                        if !candidate.server.hostname.ends_with(".fastly-masque.net") { return false; }
+                        let Ok(name) = ServerName::try_from(candidate.server.hostname.clone()) else { return false; };
+                        let addresses = if candidate.addresses.is_empty() {
+                            let Ok(Ok(addresses)) = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                tokio::net::lookup_host((candidate.server.hostname.as_str(), candidate.server.port)),
+                            ).await else { return false; };
+                            addresses.take(4).collect::<Vec<_>>()
+                        } else { candidate.addresses };
+                        for address in addresses {
+                            let endpoint = Endpoint { address, name: name.clone() };
+                            if probe(&upstream, &endpoint).await {
+                                *upstream.endpoint.write().unwrap() = endpoint;
+                                return true;
+                            }
+                        }
+                        false
+                    });
                 }
                 if expires.saturating_duration_since(now) <= Duration::from_secs(90)
                     && now >= next_renewal && renewal.is_empty()
@@ -380,16 +506,21 @@ async fn run(
     }
 }
 
-async fn probe(upstream: &Upstream) -> bool {
+async fn probe(upstream: &Upstream, endpoint: &Endpoint) -> bool {
     for host in ["example.com", "www.mozilla.org"] {
         let check = async {
-            let proxy = connect(upstream, &format!("{host}:443")).await?;
+            let proxy = connect_to(upstream, endpoint, &format!("{host}:443")).await?;
             let name = ServerName::try_from(host).map_err(io::Error::other)?;
             let mut origin = upstream.tls.connect(name, proxy).await?;
             let request = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
             origin.write_all(request.as_bytes()).await?;
             let headers = read_headers(&mut origin, Vec::new()).await?;
-            Ok::<_, io::Error>(headers.starts_with(b"HTTP/1."))
+            let status = std::str::from_utf8(&headers)
+                .ok()
+                .and_then(|headers| headers.lines().next())
+                .and_then(|line| line.split_ascii_whitespace().nth(1))
+                .and_then(|status| status.parse::<u16>().ok());
+            Ok::<_, io::Error>(status.is_some_and(|code| (200..400).contains(&code)))
         };
         if matches!(
             tokio::time::timeout(Duration::from_secs(5), check).await,
@@ -415,25 +546,22 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
         None
     };
     let remote = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut forward_head = None;
         let authority = if let Some(target) = socks_target {
             target
         } else {
             let head = read_headers(&mut client, vec![first]).await?;
-            let line = std::str::from_utf8(&head)
-                .map_err(io::Error::other)?
-                .lines()
-                .next()
-                .unwrap_or_default();
-            let mut fields = line.split_ascii_whitespace();
-            if fields.next() != Some("CONNECT") {
-                client
-                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
-                    .await?;
-                return Err(io::Error::other("Only HTTP CONNECT is supported"));
-            }
-            fields.next().unwrap_or_default().to_owned()
+            let (authority, head) = parse_http_proxy_head(&head)?;
+            forward_head = head;
+            authority
         };
-        let result = open_route(&upstream, &authority).await;
+        let mut result = open_route(&upstream, &authority).await;
+        if let (Ok(remote), Some(head)) = (&mut result, &forward_head) {
+            match remote {
+                RouteStream::Direct(stream) => stream.write_all(head).await?,
+                RouteStream::Vpn(stream) => stream.write_all(head).await?,
+            }
+        }
         if socks {
             let status = match &result {
                 Ok(_) => 0,
@@ -443,7 +571,7 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
             client
                 .write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0])
                 .await?;
-        } else {
+        } else if forward_head.is_none() || result.is_err() {
             let reply: &[u8] = match &result {
                 Ok(_) => b"HTTP/1.1 200 Connection Established\r\n\r\n",
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -466,6 +594,61 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+fn parse_http_proxy_head(head: &[u8]) -> io::Result<(String, Option<Vec<u8>>)> {
+    let line_end = head.windows(2).position(|bytes| bytes == b"\r\n")
+        .ok_or_else(|| io::Error::other("Invalid HTTP request line"))?;
+    let line = std::str::from_utf8(&head[..line_end]).map_err(io::Error::other)?;
+    let mut fields = line.split_ascii_whitespace();
+    let method = fields.next().unwrap_or_default();
+    let target = fields.next().unwrap_or_default();
+    let version = fields.next().unwrap_or_default();
+    if fields.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(io::Error::other("Invalid HTTP request line"));
+    }
+    if method == "CONNECT" {
+        return Ok((target.to_owned(), None));
+    } else {
+        let url = url::Url::parse(target).map_err(io::Error::other)?;
+        if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+            return Err(io::Error::other("Invalid HTTP proxy target"));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| io::Error::other("Missing HTTP host"))?;
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let authority = format!("{host}:{}", url.port_or_known_default().unwrap_or(80));
+        let path = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let mut rewritten = format!("{method} {path} {version}\r\n").into_bytes();
+        for header in std::str::from_utf8(&head[line_end + 2..])
+            .map_err(io::Error::other)?
+            .split("\r\n")
+            .filter(|header| !header.is_empty())
+        {
+            let name = header
+                .split_once(':')
+                .ok_or_else(|| io::Error::other("Invalid HTTP header"))?
+                .0;
+            if name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("proxy-connection")
+                || name.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            rewritten.extend_from_slice(header.as_bytes());
+            rewritten.extend_from_slice(b"\r\n");
+        }
+        rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
+        return Ok((authority, Some(rewritten)));
+    }
 }
 
 async fn socks_request(client: &mut TcpStream) -> io::Result<(u8, String, u16)> {
@@ -558,8 +741,17 @@ async fn connect(
     upstream: &Upstream,
     authority: &str,
 ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let stream = TcpStream::connect(upstream.address).await?;
-    let mut remote = upstream.tls.connect(upstream.name.clone(), stream).await?;
+    let endpoint = upstream.endpoint.read().unwrap().clone();
+    connect_to(upstream, &endpoint, authority).await
+}
+
+async fn connect_to(
+    upstream: &Upstream,
+    endpoint: &Endpoint,
+    authority: &str,
+) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let stream = TcpStream::connect(endpoint.address).await?;
+    let mut remote = upstream.tls.connect(endpoint.name.clone(), stream).await?;
     let request = {
         let pass = upstream.pass.read().unwrap();
         if pass.expires <= Instant::now() {
@@ -613,5 +805,41 @@ impl AsyncWrite for Counted<'_> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod http_proxy_tests {
+    use super::parse_http_proxy_head;
+
+    #[test]
+    fn forwards_absolute_http_requests_without_proxy_credentials() {
+        let (target, head) = parse_http_proxy_head(b"GET http://example.com:8080/a?b=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: secret\r\nProxy-Connection: keep-alive\r\n\r\n").unwrap();
+        assert_eq!(target, "example.com:8080");
+        assert_eq!(
+            head.unwrap(),
+            b"GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn accepts_connect_and_rejects_non_http_targets() {
+        let (target, head) =
+            parse_http_proxy_head(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .unwrap();
+        assert_eq!(target, "example.com:443");
+        assert!(head.is_none());
+        assert!(
+            parse_http_proxy_head(
+                b"GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http_proxy_head(
+                b"GET http://user:pass@example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            )
+            .is_err()
+        );
     }
 }

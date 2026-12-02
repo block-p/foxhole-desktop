@@ -24,6 +24,12 @@ mod tunnel;
 #[cfg(target_os = "windows")]
 #[path = "tunnel_windows.rs"]
 mod tunnel;
+#[cfg(target_os = "windows")]
+mod system_proxy_windows;
+#[cfg(target_os = "windows")]
+use system_proxy_windows::SystemProxy;
+#[cfg(target_os = "windows")]
+mod windows_routes;
 mod udp;
 mod updates;
 
@@ -43,7 +49,7 @@ struct Connection {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     tunnel: Option<tunnel::Tunnel>,
     proxy: proxy::Proxy,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     system_proxy: Option<SystemProxy>,
     country: String,
     country_code: String,
@@ -588,6 +594,7 @@ impl FoxholeApp {
             return;
         }
         let candidates = self.candidates();
+        let all_locations = self.locations.clone();
         if candidates.is_empty() {
             self.connection_error =
                 Some("No usable VPN locations are loaded. Refresh regions and try again.".into());
@@ -626,7 +633,7 @@ impl FoxholeApp {
         };
         let automatic = self.selected.is_none();
         let whole_system = self.whole_system;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let use_system_proxy = self.use_system_proxy;
         self.connecting = true;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -696,6 +703,14 @@ impl FoxholeApp {
                         }
                     }
                     let (mut proxy, country, country_code) = active.ok_or(last_error)?;
+                    if !whole_system {
+                        proxy.set_alternatives(all_locations.iter()
+                            .filter(|candidate| candidate.code == country_code)
+                            .flat_map(|candidate| candidate.servers.iter())
+                            .filter(|server| !server.quarantined)
+                            .cloned()
+                            .collect());
+                    }
                     if worker_cancel.load(Ordering::Relaxed) {
                         proxy.stop_and_wait();
                         return Err("Connection cancelled.".into());
@@ -716,18 +731,39 @@ impl FoxholeApp {
                     };
                     #[cfg(target_os = "windows")]
                     let tunnel = if whole_system {
+                        let alternatives = proxy::Proxy::prepare_tunnel_alternatives(
+                            all_locations.iter()
+                                .filter(|candidate| candidate.code == country_code)
+                                .flat_map(|candidate| candidate.servers.iter())
+                                .filter(|server| !server.quarantined)
+                                .cloned()
+                                .collect(),
+                            &worker_cancel,
+                        );
+                        let mut bypass = rules.bypass.clone();
+                        for address in alternatives.iter().flat_map(|item| &item.addresses) {
+                            if !bypass.iter().any(|network| network.contains(&address.ip())) {
+                                bypass.push(cidr::IpCidr::new_host(address.ip()));
+                            }
+                        }
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            proxy.stop_and_wait();
+                            return Err("Connection cancelled.".into());
+                        }
                         let (tunnel, system_ip) = tunnel::Tunnel::start(
                             proxy.local,
                             proxy.upstream,
                             rules.kill_switch,
-                            &rules.bypass,
+                            &bypass,
+                            &worker_cancel,
                         )?;
+                        proxy.set_tunnel_alternatives(alternatives);
                         ip = Some(system_ip);
                         Some(tunnel)
                     } else {
                         None
                     };
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
                     let system_proxy = if use_system_proxy && !whole_system {
                         Some(SystemProxy::enable(proxy.local)?)
                     } else {
@@ -738,7 +774,7 @@ impl FoxholeApp {
                         if let Some(tunnel) = tunnel {
                             let _ = tunnel.wait_for_cleanup();
                         }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
                         drop(system_proxy);
                         proxy.stop_and_wait();
                         return Err("Connection cancelled.".into());
@@ -750,7 +786,7 @@ impl FoxholeApp {
                             #[cfg(target_os = "windows")]
                             tunnel,
                             proxy,
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
                             system_proxy,
                             country,
                             country_code,
@@ -897,7 +933,7 @@ impl FoxholeApp {
                         .map(|_| ());
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     let result = Ok(());
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
                     drop(connection.system_proxy.take());
                     connection.proxy.stop_and_wait();
                     result
@@ -1875,13 +1911,17 @@ impl FoxholeApp {
                     this.edit_proxy_field(ProxyField::Port, event, cx)
                 })),
             ))
-            .when(cfg!(target_os = "linux"), |el| {
+            .when(cfg!(any(target_os = "linux", target_os = "windows")), |el| {
                 el.child(
                     button("system-proxy", "Use system proxy", self.use_system_proxy).on_click(
                         cx.listener(|this, _, _, cx| {
                             if this.connection.is_none() && !this.connecting && !this.disconnecting
                             {
                                 this.use_system_proxy = !this.use_system_proxy;
+                                #[cfg(target_os = "windows")]
+                                if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
+                                    this.connection_error = Some(error.into());
+                                }
                                 cx.notify();
                             }
                         }),
@@ -2740,6 +2780,8 @@ fn main() {
         let _ = tunnel::helper(std::env::args().skip(2).collect());
         return;
     }
+    #[cfg(target_os = "windows")]
+    let system_proxy_restore_error = system_proxy_windows::restore().err();
     let application = application();
     #[cfg(target_os = "macos")]
     let dock_app: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<FoxholeApp>>>> =
@@ -2781,8 +2823,18 @@ fn main() {
                     helper_installed: true,
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     helper_installed: false,
-                    connection_error: None,
-                    use_system_proxy: false,
+                    connection_error: {
+                        #[cfg(target_os = "windows")]
+                        { system_proxy_restore_error.as_ref().map(|error| format!("Could not restore the previous system proxy: {error}").into()) }
+                        #[cfg(not(target_os = "windows"))]
+                        { None }
+                    },
+                    use_system_proxy: {
+                        #[cfg(target_os = "windows")]
+                        { system_proxy_windows::preference() }
+                        #[cfg(not(target_os = "windows"))]
+                        { false }
+                    },
                     proxy_ip: proxy_ip.clone(),
                     proxy_port: proxy_port.clone(),
                     proxy_config_error: None,
