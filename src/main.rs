@@ -2870,6 +2870,8 @@ fn main() {
     }
     #[cfg(target_os = "windows")]
     let system_proxy_restore_error = system_proxy_windows::restore().err();
+    #[cfg(target_os = "windows")]
+    let tunnel_cleanup_error = tunnel::cleanup_stale_session().err();
     let application = application();
     #[cfg(target_os = "macos")]
     let dock_app: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<FoxholeApp>>>> =
@@ -2913,7 +2915,10 @@ fn main() {
                     helper_installed: false,
                     connection_error: {
                         #[cfg(target_os = "windows")]
-                        { system_proxy_restore_error.as_ref().map(|error| format!("Could not restore the previous system proxy: {error}").into()) }
+                        {
+                            system_proxy_restore_error.as_ref().map(|error| format!("Could not restore the previous system proxy: {error}").into())
+                                .or_else(|| tunnel_cleanup_error.as_ref().map(|error| format!("Could not clean the previous tunnel session: {error}").into()))
+                        }
                         #[cfg(not(target_os = "windows"))]
                         { None }
                     },

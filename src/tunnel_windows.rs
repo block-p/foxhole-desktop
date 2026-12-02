@@ -375,10 +375,25 @@ fn cleanup_after_helper_exit() -> Result<(), String> {
 }
 
 pub fn cleanup_helper() -> Result<(), String> {
+    let _lock = CleanupLock::acquire()?;
     let dll_path = extract_wintun()?;
     let journal = dll_path.with_file_name("tunnel-routes-v1.json");
     crate::windows_routes::recover_stale(&journal)?;
-    crate::firewall::cleanup_stale()
+    crate::firewall::cleanup_stale()?;
+    remove_tunnel_marker(&dll_path)
+}
+
+pub fn cleanup_stale_session() -> Result<(), String> {
+    let directory = tunnel_directory()?;
+    let marker = directory.join("tunnel-session-v1.json");
+    let journal = directory.join("tunnel-routes-v1.json");
+    if !marker.exists() && !journal.exists() {
+        return Ok(());
+    }
+    if CleanupLock::helper_active()? {
+        return Ok(());
+    }
+    cleanup_after_helper_exit()
 }
 
 pub fn helper(args: Vec<String>) -> Result<(), String> {
@@ -526,6 +541,7 @@ fn run_helper(
         let dll_path = extract_wintun()?;
         let journal = dll_path.with_file_name("tunnel-routes-v1.json");
         crate::windows_routes::recover_stale(&journal)?;
+        write_tunnel_marker(&dll_path)?;
         let name = "Foxray";
         let mut config = tun::Configuration::default();
         config
@@ -613,9 +629,15 @@ fn run_helper(
         let route_cleanup = routes.cleanup();
         let firewall_cleanup = firewall.map(crate::firewall::KillSwitch::disable).transpose();
         let _ = std::fs::remove_file(&dll_path);
+        let marker_cleanup = if route_cleanup.is_ok() && firewall_cleanup.is_ok() {
+            remove_tunnel_marker(&dll_path)
+        } else {
+            Ok(())
+        };
         result?;
         route_cleanup?;
         firewall_cleanup?;
+        marker_cleanup?;
         let _ = writeln!(control, "STOPPED");
         let _ = control.flush();
         Ok(())
@@ -623,6 +645,61 @@ fn run_helper(
 }
 
 struct TunnelLock(windows_sys::Win32::Foundation::HANDLE);
+
+struct CleanupLock(windows_sys::Win32::Foundation::HANDLE);
+
+impl CleanupLock {
+    fn helper_active() -> Result<bool, String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenMutexW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE},
+        };
+        let name: Vec<u16> = "Global\\FoxrayTunnelSession".encode_utf16().chain(Some(0)).collect();
+        let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        if mutex.is_null() {
+            let error = unsafe { GetLastError() };
+            if error == 2 { return Ok(false); }
+            return Err(format!("Could not inspect the previous tunnel session: {}", std::io::Error::from_raw_os_error(error as i32)));
+        }
+        let waited = unsafe { WaitForSingleObject(mutex, 0) };
+        unsafe { CloseHandle(mutex) };
+        match waited {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(false),
+            _ => Err("Could not inspect the previous tunnel session.".into()),
+        }
+    }
+
+    fn acquire() -> Result<Self, String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0},
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+        };
+        let name: Vec<u16> = "Global\\FoxrayTunnelSession".encode_utf16().chain(Some(0)).collect();
+        let mutex = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+        if mutex.is_null() {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("Could not open the tunnel session lock: {error}"));
+        }
+        let already_exists = unsafe { windows_sys::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS;
+        if !already_exists { return Ok(Self(mutex)); }
+        let waited = unsafe { WaitForSingleObject(mutex, Duration::from_secs(8).as_millis() as u32) };
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            Ok(Self(mutex))
+        } else {
+            unsafe { CloseHandle(mutex) };
+            Err("The previous Foxray tunnel helper is still active; stale-session cleanup was skipped.".into())
+        }
+    }
+}
+
+impl Drop for CleanupLock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
 
 impl TunnelLock {
     fn acquire() -> Result<Self, String> {
@@ -656,8 +733,7 @@ impl Drop for TunnelLock {
     }
 }
 
-fn extract_wintun() -> Result<std::path::PathBuf, String> {
-    use std::io::ErrorKind;
+fn tunnel_directory() -> Result<std::path::PathBuf, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = vec![0u16; 32768];
@@ -665,8 +741,33 @@ fn extract_wintun() -> Result<std::path::PathBuf, String> {
     if length == 0 || length >= buffer.len() {
         return Err("Could not find the Windows system directory for Wintun.".into());
     }
-    let mut dir = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
-    dir.push("Foxray");
+    let mut directory = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    directory.push("Foxray");
+    Ok(directory)
+}
+
+fn write_tunnel_marker(dll_path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let marker = dll_path.with_file_name("tunnel-session-v1.json");
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(marker)
+        .map_err(|error| format!("Could not record the protected tunnel session: {error}"))?;
+    let record = serde_json::json!({"version": 1, "pid": std::process::id(), "nonce": format!("{:032x}", rand::random::<u128>())});
+    file.write_all(&serde_json::to_vec(&record).map_err(|error| error.to_string())?)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("Could not record the protected tunnel session: {error}"))
+}
+
+fn remove_tunnel_marker(dll_path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(dll_path.with_file_name("tunnel-session-v1.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove the protected tunnel session record: {error}")),
+    }
+}
+
+fn extract_wintun() -> Result<std::path::PathBuf, String> {
+    use std::io::ErrorKind;
+    let dir = tunnel_directory()?;
     std::fs::create_dir_all(&dir).map_err(|error| format!("Could not prepare Wintun: {error}"))?;
     let path = dir.join("wintun-0.14.1.dll");
     match std::fs::OpenOptions::new()
