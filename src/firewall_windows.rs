@@ -816,7 +816,7 @@ mod tests {
             !child_can_connect(ip),
             "Kill Switch stopped blocking after forced helper termination"
         );
-        KillSwitch::cleanup_stale().expect("Could not clean stale Kill Switch policy");
+        cleanup_stale().expect("Could not clean stale Kill Switch policy");
         let mut restored = false;
         for _ in 0..5 {
             if child_can_connect(ip) {

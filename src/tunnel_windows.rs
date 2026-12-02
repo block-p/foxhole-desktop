@@ -378,7 +378,7 @@ pub fn cleanup_helper() -> Result<(), String> {
     let dll_path = extract_wintun()?;
     let journal = dll_path.with_file_name("tunnel-routes-v1.json");
     crate::windows_routes::recover_stale(&journal)?;
-    crate::firewall::KillSwitch::cleanup_stale()
+    crate::firewall::cleanup_stale()
 }
 
 pub fn helper(args: Vec<String>) -> Result<(), String> {
