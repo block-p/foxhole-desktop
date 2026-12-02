@@ -662,6 +662,9 @@ impl CleanupLock {
             return Err(format!("Could not inspect the previous tunnel session: {}", std::io::Error::from_raw_os_error(error as i32)));
         }
         let waited = unsafe { WaitForSingleObject(mutex, 0) };
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            unsafe { windows_sys::Win32::Foundation::ReleaseMutex(mutex) };
+        }
         unsafe { CloseHandle(mutex) };
         match waited {
             WAIT_TIMEOUT => Ok(true),
@@ -672,16 +675,20 @@ impl CleanupLock {
 
     fn acquire() -> Result<Self, String> {
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0},
+            Foundation::{
+                CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, ReleaseMutex, SetLastError,
+                WAIT_ABANDONED, WAIT_OBJECT_0,
+            },
             System::Threading::{CreateMutexW, WaitForSingleObject},
         };
         let name: Vec<u16> = "Global\\FoxrayTunnelSession".encode_utf16().chain(Some(0)).collect();
-        let mutex = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+        unsafe { SetLastError(0) };
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
         if mutex.is_null() {
             let error = std::io::Error::last_os_error();
             return Err(format!("Could not open the tunnel session lock: {error}"));
         }
-        let already_exists = unsafe { windows_sys::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS;
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         if !already_exists { return Ok(Self(mutex)); }
         let waited = unsafe { WaitForSingleObject(mutex, Duration::from_secs(8).as_millis() as u32) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
@@ -696,7 +703,10 @@ impl CleanupLock {
 impl Drop for CleanupLock {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
         }
     }
 }

@@ -123,6 +123,10 @@ jobs:
               (cd release && shasum -a 256 "$(basename "$file")") > "$file.sha256"
             fi
           done
+      - name: Smoke test the Windows tunnel data path
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python .github/scripts/windows_tunnel_smoke.py target/release/foxray.exe
       - uses: actions/upload-artifact@v4
         with:
           name: foxray-${{ matrix.platform }}-${{ matrix.arch }}
