@@ -85,6 +85,7 @@ impl SystemProxy {
     fn enable(address: std::net::SocketAddr) -> Result<Self, String> {
         let keys = [
             ("org.gnome.system.proxy", "mode"),
+            ("org.gnome.system.proxy.http", "enabled"),
             ("org.gnome.system.proxy.http", "host"),
             ("org.gnome.system.proxy.http", "port"),
             ("org.gnome.system.proxy.https", "host"),
@@ -111,6 +112,7 @@ impl SystemProxy {
         for (schema, key, value) in [
             ("org.gnome.system.proxy.http", "host", host.as_str()),
             ("org.gnome.system.proxy.http", "port", port.as_str()),
+            ("org.gnome.system.proxy.http", "enabled", "true"),
             ("org.gnome.system.proxy.https", "host", host.as_str()),
             ("org.gnome.system.proxy.https", "port", port.as_str()),
             ("org.gnome.system.proxy", "mode", "manual"),
