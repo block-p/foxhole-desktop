@@ -448,6 +448,10 @@ fn same_server_endpoint(current: &Endpoint, server: &Server, address: SocketAddr
             .eq_ignore_ascii_case(&server.hostname)
 }
 
+fn recovery_delay(retry_index: u32) -> Duration {
+    Duration::from_secs(2_u64.saturating_pow(retry_index.saturating_add(1).min(6)).min(60))
+}
+
 #[derive(Clone)]
 pub struct Alternative {
     server: Server,
@@ -495,6 +499,15 @@ mod recovery_tests {
             "192.0.2.10:443".parse().unwrap()
         ));
     }
+
+    #[test]
+    fn recovery_backoff_starts_at_two_seconds_and_caps_at_sixty() {
+        let delays = (0..8)
+            .map(recovery_delay)
+            .map(|delay| delay.as_secs())
+            .collect::<Vec<_>>();
+        assert_eq!(delays, [2, 4, 8, 16, 32, 60, 60, 60]);
+    }
 }
 
 pub(crate) struct Upstream {
@@ -531,6 +544,7 @@ async fn run(
     #[cfg(target_os = "windows")]
     let mut renewal_attempt = 0usize;
     let mut failed_probes = 0;
+    let mut recovery_retries = 0;
     let mut next_alternative = 0usize;
     let mut recovering_since: Option<Instant> = None;
     #[cfg(target_os = "windows")]
@@ -555,6 +569,7 @@ async fn run(
                     retry = Duration::from_secs(2);
                     next_renewal = now;
                     recovering_since = None;
+                    recovery_retries = 0;
                 }
                 #[cfg(target_os = "windows")]
                 {
@@ -582,6 +597,7 @@ async fn run(
                 let expires = upstream.pass.read().unwrap().expires;
                 if expires <= now {
                     if !recovering.swap(true, Ordering::Relaxed) {
+                        recovery_retries = 0;
                         clients.abort_all();
                     }
                 } else if !login_required.load(Ordering::Acquire) && now >= next_probe && health.is_empty() {
@@ -652,7 +668,10 @@ async fn run(
                     }
                 } else if matches!(&result, Some(Ok(Err(error))) if error == auth::SESSION_INVALID) {
                     login_required.store(true, Ordering::Release);
-                    if !recovering.swap(true, Ordering::Relaxed) { clients.abort_all(); }
+                    if !recovering.swap(true, Ordering::Relaxed) {
+                        recovery_retries = 0;
+                        clients.abort_all();
+                    }
                     health.abort_all();
                 } else {
                     #[cfg(target_os = "windows")]
@@ -672,14 +691,23 @@ async fn run(
                 if login_required.load(Ordering::Acquire) { continue; }
                 if matches!(result, Some(Ok(true))) && upstream.pass.read().unwrap().expires > Instant::now() {
                     failed_probes = 0;
+                    recovery_retries = 0;
                     recovering.store(false, Ordering::Relaxed);
                     next_probe = Instant::now() + Duration::from_secs(30);
                 } else {
                     failed_probes = (failed_probes + 1).min(6);
                     if failed_probes >= 3 && !recovering.swap(true, Ordering::Relaxed) {
+                        recovery_retries = 0;
                         clients.abort_all();
                     }
-                    next_probe = Instant::now() + Duration::from_secs(2_u64.pow(failed_probes).min(60));
+                    let delay = if recovering.load(Ordering::Relaxed) {
+                        let delay = recovery_delay(recovery_retries);
+                        recovery_retries = recovery_retries.saturating_add(1);
+                        delay
+                    } else {
+                        Duration::from_secs(2_u64.pow(failed_probes).min(60))
+                    };
+                    next_probe = Instant::now() + delay;
                 }
                 #[cfg(target_os = "windows")]
                 if route_changed {
