@@ -274,7 +274,7 @@ impl Proxy {
             .collect();
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn prepare_tunnel_alternatives(
         servers: Vec<Server>,
         cancelled: &AtomicBool,
@@ -331,12 +331,12 @@ impl Proxy {
         resolved
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn set_tunnel_alternatives(&self, alternatives: Vec<Alternative>) {
         *self.state.alternatives.write().unwrap() = alternatives;
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn prepare_renewal_addresses(cancelled: &AtomicBool) -> Vec<(String, Vec<SocketAddr>)> {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -373,7 +373,7 @@ impl Proxy {
         resolved
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn set_renewal_addresses(&self, addresses: Vec<(String, Vec<SocketAddr>)>) {
         *self.state.renewal_addresses.write().unwrap() = addresses;
     }

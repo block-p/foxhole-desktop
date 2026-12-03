@@ -122,7 +122,7 @@ fn apple_script_command(command: &str) -> String {
     format!("do shell script \"{escaped}\" with administrator privileges")
 }
 
-fn run_authorized(commands: &[String]) -> Result<(), String> {
+pub(crate) fn run_authorized(commands: &[String]) -> Result<(), String> {
     if commands.is_empty() {
         return Ok(());
     }

@@ -30,6 +30,9 @@ mod tunnel;
 #[cfg(target_os = "windows")]
 #[path = "tunnel_windows.rs"]
 mod tunnel;
+#[cfg(target_os = "macos")]
+#[path = "tunnel_macos.rs"]
+mod tunnel;
 #[cfg(target_os = "windows")]
 mod system_proxy_windows;
 #[cfg(target_os = "macos")]
@@ -56,7 +59,7 @@ use std::{
 };
 
 struct Connection {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     tunnel: Option<tunnel::Tunnel>,
     proxy: proxy::Proxy,
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -559,6 +562,12 @@ impl FoxholeApp {
             .as_ref()
             .and_then(|connection| connection.tunnel.as_ref())
             .map(|tunnel| tunnel.interface_name());
+        #[cfg(target_os = "macos")]
+        let tunnel_interface = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.tunnel.as_ref())
+            .map(|tunnel| tunnel.interface_name());
         self.ip_busy = true;
         self.ip_error = None;
         cx.notify();
@@ -572,6 +581,10 @@ impl FoxholeApp {
                     #[cfg(target_os = "windows")]
                     if let Some(interface) = tunnel_interface {
                         return tunnel::verify_public_ip(&interface);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if tunnel_interface.is_some() {
+                        return network::public_ip(None);
                     }
                     match endpoint {
                         Some((addr, routes)) => network::proxy_public_ip(addr, routes),
@@ -805,6 +818,48 @@ impl FoxholeApp {
                     } else {
                         None
                     };
+                    #[cfg(target_os = "macos")]
+                    let tunnel = if whole_system {
+                        if rules.kill_switch {
+                            return Err("Kill Switch is not available on macOS yet; turn it off in Routing rules to use Tunnel mode.".into());
+                        }
+                        let alternatives = proxy::Proxy::prepare_tunnel_alternatives(
+                            all_locations.iter()
+                                .filter(|candidate| candidate.code == country_code)
+                                .flat_map(|candidate| candidate.servers.iter())
+                                .filter(|server| !server.quarantined)
+                                .cloned()
+                                .collect(),
+                            &worker_cancel,
+                        );
+                        let renewal_addresses = proxy::Proxy::prepare_renewal_addresses(&worker_cancel);
+                        let mut bypass = rules.bypass.clone();
+                        for endpoint in std::iter::once(proxy.upstream)
+                            .chain(alternatives.iter().flat_map(|item| item.addresses.iter().copied()))
+                            .chain(renewal_addresses.iter().flat_map(|(_, addresses)| addresses.iter().copied()))
+                        {
+                            if !bypass.iter().any(|network| network.contains(&endpoint.ip())) {
+                                bypass.push(cidr::IpCidr::new_host(endpoint.ip()));
+                            }
+                        }
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            proxy.stop_and_wait();
+                            return Err("Connection cancelled.".into());
+                        }
+                        let (tunnel, system_ip) = tunnel::Tunnel::start(
+                            proxy.local,
+                            proxy.upstream,
+                            rules.kill_switch,
+                            &bypass,
+                            &worker_cancel,
+                        )?;
+                        proxy.set_tunnel_alternatives(alternatives);
+                        proxy.set_renewal_addresses(renewal_addresses);
+                        ip = system_ip;
+                        Some(tunnel)
+                    } else {
+                        None
+                    };
                     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                     let system_proxy = if use_system_proxy && !whole_system {
                         Some(SystemProxy::enable(proxy.local)?)
@@ -812,7 +867,7 @@ impl FoxholeApp {
                         None
                     };
                     if worker_cancel.load(Ordering::Relaxed) {
-                        #[cfg(any(target_os = "linux", target_os = "windows"))]
+                        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                         if let Some(tunnel) = tunnel {
                             let _ = tunnel.wait_for_cleanup();
                         }
@@ -826,6 +881,8 @@ impl FoxholeApp {
                             #[cfg(target_os = "linux")]
                             tunnel,
                             #[cfg(target_os = "windows")]
+                            tunnel,
+                            #[cfg(target_os = "macos")]
                             tunnel,
                             proxy,
                             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -849,7 +906,7 @@ impl FoxholeApp {
                     if let Ok((connection, _)) = result {
                         cx.spawn(async move |this, cx| {
                             cx.background_spawn(async move {
-                                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                                 if let Some(tunnel) = connection.tunnel {
                                     let _ = tunnel.wait_for_cleanup();
                                 }
@@ -978,7 +1035,14 @@ impl FoxholeApp {
                         .map(tunnel::Tunnel::wait_for_cleanup)
                         .transpose()
                         .map(|_| ());
-                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                    #[cfg(target_os = "macos")]
+                    let result = connection
+                        .tunnel
+                        .take()
+                        .map(tunnel::Tunnel::wait_for_cleanup)
+                        .transpose()
+                        .map(|_| ());
+                    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                     let result = Ok(());
                     #[cfg(target_os = "linux")]
                     drop(connection.system_proxy.take());
@@ -1101,6 +1165,14 @@ impl FoxholeApp {
                 .then(|| "System tunnel stopped.".into())
         });
         #[cfg(target_os = "windows")]
+        let error = error.or_else(|| {
+            connection
+                .tunnel
+                .as_mut()
+                .is_some_and(tunnel::Tunnel::exited)
+                .then(|| "System tunnel stopped.".into())
+        });
+        #[cfg(target_os = "macos")]
         let error = error.or_else(|| {
             connection
                 .tunnel
@@ -1364,7 +1436,7 @@ impl FoxholeApp {
                 .child(div().text_size(px(13.)).child("Add a routing rule"))
                 .child(div().flex().flex_wrap().gap_2().children(
                     ROUTING_ACTIONS.into_iter().enumerate()
-                        .filter(|(index, _)| *index != 3 || cfg!(any(target_os = "linux", target_os = "windows")))
+                        .filter(|(index, _)| *index != 3 || cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")))
                         .map(|(index, (id, label, _))| {
                             button(id, label, index == self.routing_action).h(px(32.)).py(px(0.))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1844,7 +1916,7 @@ impl FoxholeApp {
                             })),
                     )
                     .when(
-                        cfg!(any(target_os = "linux", target_os = "windows")),
+                        cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")),
                         |el| {
                             el.child(
                                 button("tun-mode", "Tunnel mode", self.whole_system)
@@ -1893,9 +1965,13 @@ impl FoxholeApp {
                     .when(
                         can_select && self.whole_system && !self.helper_installed,
                         |el| {
-                            #[cfg(target_os = "linux")]
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
                             return el.child(
-                                button("install-helper", "Install system tunnel helper", true)
+                                button(
+                                    "install-helper",
+                                    if cfg!(target_os = "macos") { "Set up Mac tunnel" } else { "Install system tunnel helper" },
+                                    true,
+                                )
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.install_helper(cx)),
                                     ),
@@ -2905,10 +2981,33 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--tunnel-diagnose") {
         std::process::exit(tunnel::diagnose());
     }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-helper-version") {
+        println!("{}", tunnel::HELPER_VERSION);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-helper-ipc") {
+        if let Err(error) = tunnel::helper(std::env::args().skip(2).collect()) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-helper-cleanup") {
+        if let Err(error) = tunnel::cleanup_helper() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(target_os = "windows")]
     let system_proxy_restore_error = system_proxy_windows::restore().err();
     #[cfg(target_os = "macos")]
     let system_proxy_restore_error = system_proxy_macos::restore().err();
+    #[cfg(target_os = "macos")]
+    let tunnel_cleanup_error = tunnel::cleanup_stale_session().err();
     #[cfg(target_os = "windows")]
     let tunnel_cleanup_error = tunnel::cleanup_stale_session().err();
     let application = application();
@@ -2950,7 +3049,9 @@ fn main() {
                     helper_installed: tunnel::installed(),
                     #[cfg(target_os = "windows")]
                     helper_installed: true,
-                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                    #[cfg(target_os = "macos")]
+                    helper_installed: tunnel::installed(),
+                    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                     helper_installed: false,
                     connection_error: {
                         #[cfg(target_os = "windows")]
@@ -2961,6 +3062,7 @@ fn main() {
                         #[cfg(target_os = "macos")]
                         {
                             system_proxy_restore_error.as_ref().map(|error| format!("Could not restore the previous system proxy: {error}").into())
+                                .or_else(|| tunnel_cleanup_error.as_ref().map(|error| format!("Could not restore the previous Mac tunnel: {error}").into()))
                         }
                         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         { None }
