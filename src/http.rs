@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 thread_local! {
     static RENEWAL_PROXY: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     static RENEWAL_ADDRESSES: std::cell::RefCell<Vec<(String, SocketAddr)>> = const { std::cell::RefCell::new(Vec::new()) };
     #[cfg(target_os = "windows")]
     static TUNNEL_INTERFACE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -20,7 +20,7 @@ pub fn with_tunnel_interface<T>(index: u32, action: impl FnOnce() -> T) -> T {
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn with_renewal_addresses<T>(
     addresses: Vec<(String, SocketAddr)>,
     action: impl FnOnce() -> T,

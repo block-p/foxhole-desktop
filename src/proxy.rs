@@ -193,7 +193,7 @@ impl Proxy {
                 name,
             }),
             alternatives: RwLock::new(Vec::new()),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             renewal_addresses: RwLock::new(Vec::new()),
             rules,
             tls,
@@ -514,7 +514,7 @@ pub(crate) struct Upstream {
     pub(crate) rules: Rules,
     pub(crate) endpoint: RwLock<Endpoint>,
     alternatives: RwLock<Vec<Alternative>>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     renewal_addresses: RwLock<Vec<(String, Vec<SocketAddr>)>>,
     tls: TlsConnector,
     pub(crate) pass: RwLock<Pass>,
@@ -541,7 +541,7 @@ async fn run(
     let mut next_probe = Instant::now() + Duration::from_secs(30);
     let mut retry = Duration::from_secs(2);
     let mut previous_generation = account_generation.load(Ordering::Acquire);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let mut renewal_attempt = 0usize;
     let mut failed_probes = 0;
     let mut recovery_retries = 0;
@@ -640,7 +640,7 @@ async fn run(
                 {
                     let account = account.read().unwrap().clone();
                     let via_proxy = local_proxy.filter(|_| expires > now && !recovering.load(Ordering::Relaxed));
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     let renewal_addresses = upstream.renewal_addresses.read().unwrap().iter()
                         .filter_map(|(host, addresses)| addresses.get(renewal_attempt % addresses.len().max(1)).map(|address| (host.clone(), *address)))
                         .collect::<Vec<_>>();
@@ -649,16 +649,16 @@ async fn run(
                             crate::http::with_renewal_proxy(proxy, || auth::request_vpn_token(&account))
                                 .or_else(|_| auth::request_vpn_token(&account))
                         } else { auth::request_vpn_token(&account) };
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
                         { crate::http::with_renewal_addresses(renewal_addresses, renew) }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         { renew() }
                     });
                 }
             }
             result = renewal.join_next(), if !renewal.is_empty() => {
                 if let Some(Ok(Ok(pass))) = result {
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     { renewal_attempt = 0; }
                     *upstream.pass.write().unwrap() = pass;
                     retry = Duration::from_secs(2);
@@ -674,7 +674,7 @@ async fn run(
                     }
                     health.abort_all();
                 } else {
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     { renewal_attempt = renewal_attempt.wrapping_add(1); }
                     next_renewal = Instant::now() + retry;
                     retry = (retry * 2).min(Duration::from_secs(60));

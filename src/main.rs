@@ -1080,7 +1080,7 @@ impl FoxholeApp {
         cx.notify();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn install_helper(&mut self, cx: &mut Context<Self>) {
         self.installing = true;
         self.connection_error = None;
@@ -1976,7 +1976,7 @@ impl FoxholeApp {
                                         cx.listener(|this, _, _, cx| this.install_helper(cx)),
                                     ),
                             );
-                            #[cfg(not(target_os = "linux"))]
+                            #[cfg(target_os = "windows")]
                             el
                         },
                     )
