@@ -273,6 +273,18 @@ pub struct SystemProxy;
 
 impl SystemProxy {
     pub fn enable(address: SocketAddr) -> Result<Self, String> {
+        let address = SocketAddr::new(
+            match address.ip() {
+                std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                }
+                std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                }
+                ip => ip,
+            },
+            address.port(),
+        );
         restore()?;
         let mut entries = Vec::new();
         for service in services()? {
