@@ -116,7 +116,34 @@ def run_ps(script, timeout=30):
     return output
 
 
+def physical_route_probe(address, interface_index, next_hop, expected):
+    script = f"""
+    $target = '{address}'
+    $route = New-NetRoute -DestinationPrefix "$target/32" -InterfaceIndex {interface_index} -NextHop '{next_hop}' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop
+    try {{
+        $client = [System.Net.Sockets.TcpClient]::new()
+        try {{
+            $task = $client.ConnectAsync($target,443)
+            $connected = $task.Wait(5000) -and $client.Connected
+        }} catch {{ $connected = $false }} finally {{ $client.Dispose() }}
+        if ($connected -ne ${str(expected).lower()}) {{ throw "Expected physical route connectivity ${str(expected).lower()}, got $connected" }}
+        "Physical route connectivity: $connected"
+    }} finally {{ Remove-NetRoute -InputObject $route -Confirm:$false -ErrorAction SilentlyContinue }}
+    """
+    return run_ps(script, timeout=20)
+
+
 def main():
+    test_public_ip = socket.gethostbyname("github.com")
+    physical = run_ps(
+        "$route = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' "
+        "| Sort-Object RouteMetric | Select-Object -First 1; "
+        "if (-not $route -or $route.NextHop -eq '0.0.0.0') { throw 'No physical IPv4 gateway found' }; "
+        "Write-Output \"$($route.InterfaceIndex)|$($route.NextHop)\""
+    ).splitlines()[-1]
+    physical_index, physical_gateway = physical.split("|", 1)
+    physical_route_probe(test_public_ip, physical_index, physical_gateway, True)
+
     socks, socks_port = start_socks()
     control_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     control_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -184,6 +211,8 @@ def main():
         if f"{TEST_HOST}:{TEST_PORT}" not in RESULT["socks_requests"]:
             raise RuntimeError("virtual DNS did not map the test name into a tunneled SOCKS request")
 
+        physical_route_probe(test_public_ip, physical_index, physical_gateway, False)
+
         routes = run_ps(
             "Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
             "Where-Object { $_.DestinationPrefix -in @('0.0.0.0/1','128.0.0.0/1') -and $_.NextHop -eq '172.31.255.1' } | "
@@ -192,15 +221,15 @@ def main():
         if "0.0.0.0/1" not in routes or "128.0.0.0/1" not in routes:
             raise RuntimeError(f"both IPv4 tunnel routes were not active: {routes}")
 
-        control.shutdown(socket.SHUT_WR)
-        stopped = reader.readline().decode("utf-8", "replace").strip()
-        print(f"helper cleanup response: {stopped}", flush=True)
-        if stopped != "STOPPED":
-            raise RuntimeError(f"helper did not confirm cleanup: {stopped}")
+        helper.kill()
+        if helper.wait(timeout=15) == 0:
+            raise RuntimeError("forced tunnel helper termination unexpectedly returned success")
         reader.close()
         control.close()
-        if helper.wait(timeout=15) != 0:
-            raise RuntimeError(f"tunnel helper exited with {helper.returncode}")
+        physical_route_probe(test_public_ip, physical_index, physical_gateway, False)
+
+        subprocess.run([EXE, "--tun-helper-cleanup"], check=True, timeout=75)
+        physical_route_probe(test_public_ip, physical_index, physical_gateway, True)
 
         routes = run_ps(
             "Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
@@ -211,7 +240,7 @@ def main():
             raise RuntimeError(f"tunnel routes remained after helper exit: {routes}")
         marker_check = "if (Test-Path (Join-Path $env:SystemRoot 'System32\\Foxray\\tunnel-session-v1.json')) { 'marker remains' }"
         if run_ps(marker_check):
-            raise RuntimeError("tunnel session marker remained after graceful cleanup")
+            raise RuntimeError("tunnel session marker remained after stale-session cleanup")
         cleaned = True
         print("Windows tunnel smoke test passed", flush=True)
     finally:
