@@ -439,10 +439,62 @@ pub(crate) struct Endpoint {
     pub(crate) name: ServerName<'static>,
 }
 
+fn same_server_endpoint(current: &Endpoint, server: &Server, address: SocketAddr) -> bool {
+    current.address == address
+        && current.address.port() == server.port
+        && current
+            .name
+            .to_str()
+            .eq_ignore_ascii_case(&server.hostname)
+}
+
 #[derive(Clone)]
 pub struct Alternative {
     server: Server,
     pub addresses: Vec<SocketAddr>,
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn current() -> Endpoint {
+        Endpoint {
+            address: "192.0.2.10:443".parse().unwrap(),
+            name: ServerName::try_from("vpn1.fastly-masque.net".to_owned()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn recovery_skips_the_current_server_address_but_keeps_other_endpoints() {
+        let current = current();
+        let same_server = Server {
+            hostname: "vpn1.fastly-masque.net".into(),
+            port: 443,
+            quarantined: false,
+        };
+        assert!(same_server_endpoint(
+            &current,
+            &same_server,
+            "192.0.2.10:443".parse().unwrap()
+        ));
+        assert!(!same_server_endpoint(
+            &current,
+            &same_server,
+            "192.0.2.11:443".parse().unwrap()
+        ));
+
+        let other_server = Server {
+            hostname: "vpn2.fastly-masque.net".into(),
+            port: 443,
+            quarantined: false,
+        };
+        assert!(!same_server_endpoint(
+            &current,
+            &other_server,
+            "192.0.2.10:443".parse().unwrap()
+        ));
+    }
 }
 
 pub(crate) struct Upstream {
@@ -555,6 +607,9 @@ async fn run(
                             addresses.take(4).collect::<Vec<_>>()
                         } else { candidate.addresses };
                         for address in addresses {
+                            if same_server_endpoint(&current, &candidate.server, address) {
+                                continue;
+                            }
                             let endpoint = Endpoint { address, name: name.clone() };
                             if probe(&upstream, &endpoint).await {
                                 *upstream.endpoint.write().unwrap() = endpoint;
