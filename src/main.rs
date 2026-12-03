@@ -2026,14 +2026,6 @@ impl FoxholeApp {
                                     }
                                 })),
                         )
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(10.))
-                                .text_color(rgb(MUTED))
-                                .child("Proxy-aware apps only."),
-                        ),
                 )
             });
         let metrics = div()
