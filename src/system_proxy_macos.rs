@@ -157,7 +157,7 @@ fn restore_commands(entries: &[ServiceState]) -> Vec<String> {
             let mut bypass = vec![
                 "/usr/sbin/networksetup".to_owned(),
                 "-setproxybypassdomains".to_owned(),
-                service,
+                service.clone(),
             ];
             bypass.extend(state.bypass.iter().map(|domain| shell_quote(domain)));
             if state.bypass.is_empty() {
