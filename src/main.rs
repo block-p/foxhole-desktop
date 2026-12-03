@@ -2893,6 +2893,10 @@ fn main() {
         return;
     }
     #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--tunnel-diagnose") {
+        std::process::exit(tunnel::diagnose());
+    }
+    #[cfg(target_os = "windows")]
     let system_proxy_restore_error = system_proxy_windows::restore().err();
     #[cfg(target_os = "windows")]
     let tunnel_cleanup_error = tunnel::cleanup_stale_session().err();
