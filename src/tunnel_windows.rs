@@ -2,6 +2,7 @@ use crate::network;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -840,6 +841,40 @@ fn extract_wintun() -> Result<std::path::PathBuf, String> {
         Err(error) => return Err(format!("Could not unpack Wintun: {error}")),
     }
     Ok(path)
+}
+
+
+fn run_with_timeout(mut command: Command, timeout: Duration) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Windows network command timed out"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn run_powershell(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new("powershell.exe");
+    command.creation_flags(0x08000000).args([
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script,
+    ]);
+    let output = run_with_timeout(command, Duration::from_secs(30))
+        .map_err(|error| format!("Could not run Windows network configuration: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(if stderr.is_empty() { String::from_utf8_lossy(&output.stdout).trim().to_owned() } else { stderr })
+    }
 }
 
 /// One-shot, script-free diagnostic for Tunnel mode on Windows.
