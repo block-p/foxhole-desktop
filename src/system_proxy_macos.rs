@@ -182,11 +182,7 @@ fn restore_commands(entries: &[ServiceState]) -> Vec<String> {
     commands
 }
 
-fn restore_mode_commands(
-    service: &ServiceState,
-    index: usize,
-    restore_bypass: bool,
-) -> Vec<String> {
+fn restore_mode_commands(service: &ServiceState, index: usize) -> Vec<String> {
     let proxy = &service.proxies[index];
     let network_service = shell_quote(&service.service);
     let mut commands = vec![format!(
@@ -195,18 +191,6 @@ fn restore_mode_commands(
         shell_quote(&proxy.server),
         proxy.port
     )];
-    if restore_bypass {
-        let mut bypass = vec![
-            "/usr/sbin/networksetup".to_owned(),
-            "-setproxybypassdomains".to_owned(),
-            network_service.clone(),
-        ];
-        bypass.extend(proxy.bypass.iter().map(|domain| shell_quote(domain)));
-        if proxy.bypass.is_empty() {
-            bypass.push("Empty".to_owned());
-        }
-        commands.push(bypass.join(" "));
-    }
     let state_switch = match MODES[index].0 {
         "SOCKS" => "-setsocksfirewallproxystate",
         "HTTP" => "-setwebproxystate",
@@ -253,7 +237,7 @@ pub fn restore() -> Result<(), String> {
                 && current.server == journal.endpoint.ip().to_string()
                 && current.port == journal.endpoint.port()
             {
-                commands.extend(restore_mode_commands(service, index, false));
+                commands.extend(restore_mode_commands(service, index));
             }
         }
         if restore_bypass {
