@@ -90,6 +90,8 @@ impl SystemProxy {
             ("org.gnome.system.proxy.http", "port"),
             ("org.gnome.system.proxy.https", "host"),
             ("org.gnome.system.proxy.https", "port"),
+            ("org.gnome.system.proxy.socks", "host"),
+            ("org.gnome.system.proxy.socks", "port"),
         ];
         let mut values = Vec::new();
         for (schema, key) in keys {
@@ -115,6 +117,8 @@ impl SystemProxy {
             ("org.gnome.system.proxy.http", "enabled", "true"),
             ("org.gnome.system.proxy.https", "host", host.as_str()),
             ("org.gnome.system.proxy.https", "port", port.as_str()),
+            ("org.gnome.system.proxy.socks", "host", host.as_str()),
+            ("org.gnome.system.proxy.socks", "port", port.as_str()),
             ("org.gnome.system.proxy", "mode", "manual"),
         ] {
             let status = std::process::Command::new("gsettings")
