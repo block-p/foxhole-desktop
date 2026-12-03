@@ -2003,7 +2003,7 @@ impl FoxholeApp {
             .when(cfg!(any(target_os = "linux", target_os = "windows")), |el| {
                 el.child(
                     div()
-                        .w(px(190.))
+                        .w(px(160.))
                         .min_w(px(0.))
                         .flex_shrink_0()
                         .flex()
@@ -2028,7 +2028,7 @@ impl FoxholeApp {
                                 .truncate()
                                 .text_size(px(10.))
                                 .text_color(rgb(MUTED))
-                                .child("For apps that honor system proxy settings."),
+                                .child("For proxy-aware apps only."),
                         ),
                 )
             });
