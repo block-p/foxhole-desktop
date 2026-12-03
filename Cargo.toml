@@ -1,6 +1,6 @@
 [package]
 name = "foxray"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 description = "Foxray Rust and GPUI desktop VPN client"
 license = "MIT"

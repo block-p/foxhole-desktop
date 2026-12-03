@@ -146,7 +146,7 @@ jobs:
         with:
           path: release
           merge-multiple: true
-      - name: Create draft release
+      - name: Publish desktop release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "Foxray Desktop $GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Foxray Desktop $GITHUB_REF_NAME"
