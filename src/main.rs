@@ -2000,19 +2000,29 @@ impl FoxholeApp {
             ))
             .when(cfg!(any(target_os = "linux", target_os = "windows")), |el| {
                 el.child(
-                    button("system-proxy", "Use system proxy", self.use_system_proxy).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if this.connection.is_none() && !this.connecting && !this.disconnecting
-                            {
-                                this.use_system_proxy = !this.use_system_proxy;
-                                #[cfg(target_os = "windows")]
-                                if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
-                                    this.connection_error = Some(error.into());
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(button("system-proxy", "Use system proxy", self.use_system_proxy).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if this.connection.is_none() && !this.connecting && !this.disconnecting
+                                {
+                                    this.use_system_proxy = !this.use_system_proxy;
+                                    #[cfg(target_os = "windows")]
+                                    if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
+                                        this.connection_error = Some(error.into());
+                                    }
+                                    cx.notify();
                                 }
-                                cx.notify();
-                            }
-                        }),
-                    ),
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(MUTED))
+                                .child("Only apps that follow system proxy settings are covered."),
+                        ),
                 )
             });
         let metrics = div()

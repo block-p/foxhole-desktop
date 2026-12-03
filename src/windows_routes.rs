@@ -47,6 +47,10 @@ fn status(code: u32, context: &str) -> Result<(), String> {
     }
 }
 fn best(ip: IpAddr) -> Result<MIB_IPFORWARD_ROW2, String> {
+    best_with_source(ip).map(|(route, _)| route)
+}
+
+fn best_with_source(ip: IpAddr) -> Result<(MIB_IPFORWARD_ROW2, IpAddr), String> {
     let mut route = MIB_IPFORWARD_ROW2::default();
     let mut source = SOCKADDR_INET::default();
     status(
@@ -63,7 +67,8 @@ fn best(ip: IpAddr) -> Result<MIB_IPFORWARD_ROW2, String> {
         },
         "Finding the original network route",
     )?;
-    Ok(route)
+    let (source, _) = address(source)?;
+    Ok((route, source))
 }
 
 pub struct Routes {
@@ -626,8 +631,8 @@ fn default_identity(route: MIB_IPFORWARD_ROW2) -> (u32, u32) {
     })
 }
 
-pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
-    let route = best(ip).ok()?;
+pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr, IpAddr)> {
+    let (route, source) = best_with_source(ip).ok()?;
     let gateway = match unsafe { route.NextHop.si_family } {
         AF_INET => IpAddr::V4(Ipv4Addr::from(unsafe {
             route.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()
@@ -637,7 +642,7 @@ pub fn route_fingerprint(ip: IpAddr) -> Option<(u32, IpAddr)> {
         })),
         _ => return None,
     };
-    Some((route.InterfaceIndex, gateway))
+    Some((route.InterfaceIndex, gateway, source))
 }
 pub fn interface_index(name: &str) -> Result<u32, String> {
     let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
@@ -715,6 +720,15 @@ mod tests {
         assert_eq!(record["luid"], 0x1234);
         assert_eq!(record["metric"], 7);
         assert_eq!(record["protocol"], 3);
+    }
+
+    #[test]
+    fn route_fingerprint_includes_the_selected_source_address() {
+        let destination = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let (index, _, source) = route_fingerprint(destination)
+            .expect("Windows should select an interface for the test destination");
+        assert_ne!(index, 0);
+        assert!(!source.is_unspecified());
     }
 
     #[test]
