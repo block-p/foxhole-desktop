@@ -32,8 +32,12 @@ mod tunnel;
 mod tunnel;
 #[cfg(target_os = "windows")]
 mod system_proxy_windows;
+#[cfg(target_os = "macos")]
+mod system_proxy_macos;
 #[cfg(target_os = "windows")]
 use system_proxy_windows::SystemProxy;
+#[cfg(target_os = "macos")]
+use system_proxy_macos::SystemProxy;
 #[cfg(target_os = "windows")]
 mod windows_routes;
 mod udp;
@@ -55,7 +59,7 @@ struct Connection {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     tunnel: Option<tunnel::Tunnel>,
     proxy: proxy::Proxy,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     system_proxy: Option<SystemProxy>,
     country: String,
     country_code: String,
@@ -660,7 +664,7 @@ impl FoxholeApp {
         };
         let automatic = self.selected.is_none();
         let whole_system = self.whole_system;
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         let use_system_proxy = self.use_system_proxy;
         self.connecting = true;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -801,7 +805,7 @@ impl FoxholeApp {
                     } else {
                         None
                     };
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                     let system_proxy = if use_system_proxy && !whole_system {
                         Some(SystemProxy::enable(proxy.local)?)
                     } else {
@@ -812,7 +816,7 @@ impl FoxholeApp {
                         if let Some(tunnel) = tunnel {
                             let _ = tunnel.wait_for_cleanup();
                         }
-                        #[cfg(any(target_os = "linux", target_os = "windows"))]
+                        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                         drop(system_proxy);
                         proxy.stop_and_wait();
                         return Err("Connection cancelled.".into());
@@ -824,7 +828,7 @@ impl FoxholeApp {
                             #[cfg(target_os = "windows")]
                             tunnel,
                             proxy,
-                            #[cfg(any(target_os = "linux", target_os = "windows"))]
+                            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                             system_proxy,
                             country,
                             country_code,
@@ -979,6 +983,11 @@ impl FoxholeApp {
                     #[cfg(target_os = "linux")]
                     drop(connection.system_proxy.take());
                     #[cfg(target_os = "windows")]
+                    let result = match connection.system_proxy.take() {
+                        Some(system_proxy) => result.and(system_proxy.disable()),
+                        None => result,
+                    };
+                    #[cfg(target_os = "macos")]
                     let result = match connection.system_proxy.take() {
                         Some(system_proxy) => result.and(system_proxy.disable()),
                         None => result,
@@ -2000,7 +2009,7 @@ impl FoxholeApp {
                     this.edit_proxy_field(ProxyField::Port, event, cx)
                 })),
             ))
-            .when(cfg!(any(target_os = "linux", target_os = "windows")), |el| {
+            .when(cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")), |el| {
                 el.child(
                     div()
                         .w(px(132.))
@@ -2020,6 +2029,10 @@ impl FoxholeApp {
                                         this.use_system_proxy = !this.use_system_proxy;
                                         #[cfg(target_os = "windows")]
                                         if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
+                                            this.connection_error = Some(error.into());
+                                        }
+                                        #[cfg(target_os = "macos")]
+                                        if let Err(error) = system_proxy_macos::save_preference(this.use_system_proxy) {
                                             this.connection_error = Some(error.into());
                                         }
                                         cx.notify();
@@ -2894,6 +2907,8 @@ fn main() {
     }
     #[cfg(target_os = "windows")]
     let system_proxy_restore_error = system_proxy_windows::restore().err();
+    #[cfg(target_os = "macos")]
+    let system_proxy_restore_error = system_proxy_macos::restore().err();
     #[cfg(target_os = "windows")]
     let tunnel_cleanup_error = tunnel::cleanup_stale_session().err();
     let application = application();
@@ -2943,13 +2958,19 @@ fn main() {
                             system_proxy_restore_error.as_ref().map(|error| format!("Could not restore the previous system proxy: {error}").into())
                                 .or_else(|| tunnel_cleanup_error.as_ref().map(|error| format!("Could not clean the previous tunnel session: {error}").into()))
                         }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(target_os = "macos")]
+                        {
+                            system_proxy_restore_error.as_ref().map(|error| format!("Could not restore the previous system proxy: {error}").into())
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         { None }
                     },
                     use_system_proxy: {
                         #[cfg(target_os = "windows")]
                         { system_proxy_windows::preference() }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(target_os = "macos")]
+                        { system_proxy_macos::preference() }
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         { false }
                     },
                     proxy_ip: proxy_ip.clone(),
