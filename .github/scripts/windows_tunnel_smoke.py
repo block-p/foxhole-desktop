@@ -9,6 +9,8 @@ import time
 
 EXE = os.path.abspath(sys.argv[1])
 TEST_IP = "198.51.100.10"
+TEST_IPV6 = "2001:db8::10"
+TEST_HOST = "foxray-tunnel-smoke.example.com"
 TEST_PORT = 18080
 RESULT = {"socks_requests": []}
 
@@ -45,7 +47,11 @@ def handle_socks(client):
             raise ConnectionError("invalid SOCKS address type")
         port = struct.unpack("!H", recv_exact(client, 2))[0]
         RESULT["socks_requests"].append(f"{host}:{port}")
-        if (host, port) != (TEST_IP, TEST_PORT):
+        if (host, port) not in {
+            (TEST_IP, TEST_PORT),
+            (TEST_IPV6, TEST_PORT),
+            (TEST_HOST, TEST_PORT),
+        }:
             client.sendall(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
             raise ConnectionError(f"unexpected target {host}:{port}")
 
@@ -141,7 +147,7 @@ def main():
             "local": f"127.0.0.1:{socks_port}",
             "upstream": "1.1.1.1:443",
             "bypass": ["1.1.1.1/32"],
-            "kill_switch": False,
+            "kill_switch": True,
             "firewall_bypass": [],
             "vpn_endpoints": ["1.1.1.1:443"],
         }
@@ -159,6 +165,24 @@ def main():
             raise RuntimeError("test HTTP response did not pass through the tunnel")
         if f"{TEST_IP}:{TEST_PORT}" not in RESULT["socks_requests"]:
             raise RuntimeError("the local SOCKS test server received no tunneled request")
+
+        body = run_ps(
+            f"(Invoke-WebRequest -UseBasicParsing -Uri 'http://[{TEST_IPV6}]:{TEST_PORT}/' -TimeoutSec 30).Content",
+            timeout=45,
+        )
+        if "Foxray tunnel route OK" not in body:
+            raise RuntimeError("test IPv6 HTTP response did not pass through the tunnel")
+        if f"{TEST_IPV6}:{TEST_PORT}" not in RESULT["socks_requests"]:
+            raise RuntimeError("the local SOCKS test server received no tunneled IPv6 request")
+
+        body = run_ps(
+            f"(Invoke-WebRequest -UseBasicParsing -Uri 'http://{TEST_HOST}:{TEST_PORT}/' -TimeoutSec 30).Content",
+            timeout=45,
+        )
+        if "Foxray tunnel route OK" not in body:
+            raise RuntimeError("test DNS-mapped HTTP response did not pass through the tunnel")
+        if f"{TEST_HOST}:{TEST_PORT}" not in RESULT["socks_requests"]:
+            raise RuntimeError("virtual DNS did not map the test name into a tunneled SOCKS request")
 
         routes = run_ps(
             "Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
