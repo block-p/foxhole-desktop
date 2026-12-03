@@ -12,7 +12,8 @@ TEST_IP = "198.51.100.10"
 TEST_IPV6 = "2001:db8::10"
 TEST_HOST = "foxray-tunnel-smoke.example.com"
 TEST_PORT = 18080
-RESULT = {"socks_requests": []}
+TEST_UDP_PORT = 18081
+RESULT = {"socks_requests": [], "socks_udp_requests": []}
 
 
 def recv_exact(conn, size):
@@ -34,8 +35,22 @@ def handle_socks(client):
         client.sendall(b"\x05\x00")
 
         version, command, _, address_type = recv_exact(client, 4)
-        if version != 5 or command != 1:
+        if version != 5 or command not in (1, 3):
             raise ConnectionError("unsupported SOCKS request")
+        if command == 3:
+            if address_type == 1:
+                recv_exact(client, 4)
+            elif address_type == 3:
+                recv_exact(client, recv_exact(client, 1)[0])
+            elif address_type == 4:
+                recv_exact(client, 16)
+            else:
+                raise ConnectionError("invalid SOCKS UDP association address")
+            recv_exact(client, 2)
+            client.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", UDP_PORT))
+            while client.recv(1024):
+                pass
+            return
         if address_type == 1:
             host = socket.inet_ntoa(recv_exact(client, 4))
         elif address_type == 3:
@@ -82,6 +97,42 @@ def start_socks():
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", 0))
     server.listen(8)
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    global UDP_PORT
+    UDP_PORT = udp.getsockname()[1]
+
+    def udp_loop():
+        while True:
+            try:
+                packet, client = udp.recvfrom(65_535)
+            except OSError:
+                return
+            try:
+                if len(packet) < 7 or packet[:3] != b"\x00\x00\x00":
+                    raise ValueError("invalid SOCKS UDP header")
+                address_type = packet[3]
+                if address_type == 1:
+                    host = socket.inet_ntoa(packet[4:8])
+                    end = 8
+                elif address_type == 3:
+                    size = packet[4]
+                    host = packet[5 : 5 + size].decode("ascii")
+                    end = 5 + size
+                elif address_type == 4:
+                    host = socket.inet_ntop(socket.AF_INET6, packet[4:20])
+                    end = 20
+                else:
+                    raise ValueError("invalid SOCKS UDP address type")
+                port = struct.unpack("!H", packet[end : end + 2])[0]
+                if (host, port) != (TEST_IP, TEST_UDP_PORT) and (host, port) != (TEST_HOST, TEST_UDP_PORT):
+                    raise ValueError(f"unexpected UDP target {host}:{port}")
+                RESULT["socks_udp_requests"].append(f"{host}:{port}")
+                udp.sendto(packet, client)
+            except Exception as error:  # noqa: BLE001
+                print(f"SOCKS UDP test server: {error}", flush=True)
+
+    threading.Thread(target=udp_loop, daemon=True).start()
 
     def accept_loop():
         while True:
@@ -92,7 +143,7 @@ def start_socks():
             threading.Thread(target=handle_socks, args=(client,), daemon=True).start()
 
     threading.Thread(target=accept_loop, daemon=True).start()
-    return server, server.getsockname()[1]
+    return server, udp, server.getsockname()[1]
 
 
 def pump(stream, name):
@@ -144,7 +195,7 @@ def main():
     physical_index, physical_gateway = physical.split("|", 1)
     physical_route_probe(test_public_ip, physical_index, physical_gateway, True)
 
-    socks, socks_port = start_socks()
+    socks, socks_udp, socks_port = start_socks()
     control_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     control_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     control_server.bind(("127.0.0.1", 0))
@@ -211,6 +262,21 @@ def main():
         if f"{TEST_HOST}:{TEST_PORT}" not in RESULT["socks_requests"]:
             raise RuntimeError("virtual DNS did not map the test name into a tunneled SOCKS request")
 
+        response = run_ps(
+            "$client = [System.Net.Sockets.UdpClient]::new(); "
+            "$client.Client.ReceiveTimeout = 10000; "
+            f"$client.Connect('{TEST_IP}',{TEST_UDP_PORT}); "
+            "$payload = [Text.Encoding]::UTF8.GetBytes('foxray-udp-smoke'); "
+            "[void]$client.Send($payload,$payload.Length); "
+            "$peer = [Net.IPEndPoint]::new([Net.IPAddress]::Any,0); "
+            "$reply = $client.Receive([ref]$peer); $client.Dispose(); "
+            "[Text.Encoding]::UTF8.GetString($reply)"
+        )
+        if "foxray-udp-smoke" not in response:
+            raise RuntimeError("UDP echo response did not pass through the tunnel")
+        if f"{TEST_IP}:{TEST_UDP_PORT}" not in RESULT["socks_udp_requests"]:
+            raise RuntimeError("the local SOCKS UDP relay received no tunneled UDP datagram")
+
         physical_route_probe(test_public_ip, physical_index, physical_gateway, False)
 
         routes = run_ps(
@@ -246,6 +312,7 @@ def main():
     finally:
         control_server.close()
         socks.close()
+        socks_udp.close()
         if control is not None:
             try:
                 control.shutdown(socket.SHUT_WR)

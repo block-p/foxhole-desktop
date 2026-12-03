@@ -348,3 +348,50 @@ fn take_capsule(input: &[u8]) -> io::Result<Option<(Option<&[u8]>, usize)>> {
     };
     Ok(Some((data, end)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socks_udp_targets_parse_ipv4_ipv6_and_domain_names() {
+        let ipv4 = [0, 0, 0, 1, 198, 51, 100, 10, 0x46, 0x50, 1, 2, 3];
+        assert_eq!(target(&ipv4), Some(("198.51.100.10".into(), 18_000, 10)));
+
+        let mut ipv6 = vec![0, 0, 0, 4];
+        ipv6.extend_from_slice(&"2001:db8::10".parse::<Ipv6Addr>().unwrap().octets());
+        ipv6.extend_from_slice(&[0x01, 0xbb, 0xaa]);
+        assert_eq!(target(&ipv6), Some(("2001:db8::10".into(), 443, 22)));
+
+        let domain = b"\x00\x00\x00\x03\x0bexample.com\x01\xbbdata";
+        assert_eq!(target(domain), Some(("example.com".into(), 443, 18)));
+    }
+
+    #[test]
+    fn capsule_datagrams_round_trip_through_the_largest_supported_payload() {
+        for size in [0, 1, 63, 64, 16_383, 16_384, MAX_DATAGRAM] {
+            let payload = vec![0x5a; size];
+            let encoded = capsule(&payload);
+            let (decoded, used) = take_capsule(&encoded).unwrap().unwrap();
+            assert_eq!(decoded, Some(payload.as_slice()), "payload size {size}");
+            assert_eq!(used, encoded.len(), "payload size {size}");
+        }
+    }
+
+    #[test]
+    fn incomplete_capsules_wait_for_more_bytes_and_unknown_capsules_are_skipped() {
+        let encoded = capsule(b"video datagram");
+        for end in 0..encoded.len() {
+            assert!(take_capsule(&encoded[..end]).unwrap().is_none());
+        }
+
+        let mut input = BytesMut::from(&[1, 0][..]);
+        input.extend_from_slice(&capsule(b"next"));
+        let (unknown, used) = take_capsule(&input).unwrap().unwrap();
+        assert_eq!(unknown, None);
+        input.advance(used);
+        let (next, used) = take_capsule(&input).unwrap().unwrap();
+        assert_eq!(next, Some(&b"next"[..]));
+        assert_eq!(used, input.len());
+    }
+}
