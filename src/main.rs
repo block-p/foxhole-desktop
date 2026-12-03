@@ -628,6 +628,73 @@ impl FoxholeApp {
         self.connect_on(bind, cx);
     }
 
+    fn toggle_system_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.connecting || self.disconnecting || self.installing {
+            return;
+        }
+
+        let enabled = !self.use_system_proxy;
+        self.connection_error = None;
+        if let Some(connection) = self.connection.as_mut() {
+            // System proxy only applies to Proxy mode. A tunnel already routes
+            // system traffic directly through its virtual interface.
+            if self.whole_system {
+                return;
+            }
+
+            #[cfg(target_os = "linux")]
+            let result = if enabled {
+                SystemProxy::enable(connection.proxy.local).map(|proxy| {
+                    connection.system_proxy = Some(proxy);
+                })
+            } else {
+                drop(connection.system_proxy.take());
+                Ok(())
+            };
+
+            #[cfg(target_os = "windows")]
+            let result = if enabled {
+                system_proxy_windows::SystemProxy::enable(connection.proxy.local).map(|proxy| {
+                    connection.system_proxy = Some(proxy);
+                })
+            } else {
+                match connection.system_proxy.take() {
+                    Some(proxy) => proxy.disable(),
+                    None => Ok(()),
+                }
+            };
+
+            #[cfg(target_os = "macos")]
+            let result = if enabled {
+                system_proxy_macos::SystemProxy::enable(connection.proxy.local).map(|proxy| {
+                    connection.system_proxy = Some(proxy);
+                })
+            } else {
+                match connection.system_proxy.take() {
+                    Some(proxy) => proxy.disable(),
+                    None => Ok(()),
+                }
+            };
+
+            if let Err(error) = result {
+                self.connection_error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        }
+
+        self.use_system_proxy = enabled;
+        #[cfg(target_os = "windows")]
+        if let Err(error) = system_proxy_windows::save_preference(enabled) {
+            self.connection_error = Some(error.into());
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(error) = system_proxy_macos::save_preference(enabled) {
+            self.connection_error = Some(error.into());
+        }
+        cx.notify();
+    }
+
     fn connect_on(&mut self, bind: Option<std::net::SocketAddr>, cx: &mut Context<Self>) {
         if self.connecting || self.disconnecting || self.installing || self.connection.is_some() {
             return;
@@ -2102,19 +2169,7 @@ impl FoxholeApp {
                                 .px(px(8.))
                                 .w_full()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.connection.is_none() && !this.connecting && !this.disconnecting
-                                    {
-                                        this.use_system_proxy = !this.use_system_proxy;
-                                        #[cfg(target_os = "windows")]
-                                        if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
-                                            this.connection_error = Some(error.into());
-                                        }
-                                        #[cfg(target_os = "macos")]
-                                        if let Err(error) = system_proxy_macos::save_preference(this.use_system_proxy) {
-                                            this.connection_error = Some(error.into());
-                                        }
-                                        cx.notify();
-                                    }
+                                    this.toggle_system_proxy(cx);
                                 })),
                         )
                 )
