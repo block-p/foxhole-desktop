@@ -1937,10 +1937,10 @@ impl FoxholeApp {
             .bg(rgb(PANEL))
             .child(
                 div()
+                    .w(px(92.))
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
+                    .flex_shrink_0()
                     .child(div().truncate().text_size(px(13.)).child("Local proxy"))
                     .child(
                         div()
@@ -1965,7 +1965,7 @@ impl FoxholeApp {
                     "Local proxy IP address",
                     &self.proxy_ip,
                     &self.proxy_ip_focus,
-                    150.,
+                    142.,
                 )
                 .when(!can_edit_proxy, |el| {
                     el.bg(rgb(PANEL)).text_color(rgb(MUTED))
@@ -2003,32 +2003,36 @@ impl FoxholeApp {
             .when(cfg!(any(target_os = "linux", target_os = "windows")), |el| {
                 el.child(
                     div()
-                        .w(px(160.))
-                        .min_w(px(0.))
+                        .w(px(132.))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(button("system-proxy", "Use system proxy", self.use_system_proxy).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if this.connection.is_none() && !this.connecting && !this.disconnecting
-                                {
-                                    this.use_system_proxy = !this.use_system_proxy;
-                                    #[cfg(target_os = "windows")]
-                                    if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
-                                        this.connection_error = Some(error.into());
+                        .child(
+                            button("system-proxy", "System proxy", self.use_system_proxy)
+                                .h(px(32.))
+                                .py(px(0.))
+                                .px(px(8.))
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.connection.is_none() && !this.connecting && !this.disconnecting
+                                    {
+                                        this.use_system_proxy = !this.use_system_proxy;
+                                        #[cfg(target_os = "windows")]
+                                        if let Err(error) = system_proxy_windows::save_preference(this.use_system_proxy) {
+                                            this.connection_error = Some(error.into());
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }),
-                        ))
+                                })),
+                        )
                         .child(
                             div()
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_size(px(10.))
                                 .text_color(rgb(MUTED))
-                                .child("For proxy-aware apps only."),
+                                .child("Proxy-aware apps only."),
                         ),
                 )
             });
