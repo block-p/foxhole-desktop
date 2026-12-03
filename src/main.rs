@@ -18,6 +18,7 @@ mod flags;
 mod guardian;
 mod http;
 mod icons;
+mod logfile;
 mod network;
 mod proxy;
 mod routing;
@@ -878,6 +879,7 @@ impl FoxholeApp {
                     Err(error) => {
                         #[cfg(target_os = "windows")]
                         diagnostics::record(&error);
+                        logfile::note_error("connection failed", &error);
                         this.connection_error = Some(error.into());
                         this.refresh_ip(cx);
                     }

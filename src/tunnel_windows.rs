@@ -44,6 +44,7 @@ impl Tunnel {
             .map_err(|error| error.to_string())?
             .port();
         let token = format!("{:032x}", rand::random::<u128>());
+        crate::logfile::note("windows tunnel: requesting administrator rights");
         let launch_token = token.clone();
         let (launch_tx, launch_rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -65,6 +66,7 @@ impl Tunnel {
                 }
             }
             if Instant::now() >= deadline {
+                crate::logfile::note("windows tunnel: the elevated helper never connected");
                 return Err("Windows tunnel permission request timed out or was cancelled.".into());
             }
             match listener.accept() {
@@ -154,6 +156,7 @@ impl Tunnel {
         let ip = match verify_public_ip(&tunnel.name) {
             Ok(ip) => ip,
             Err(error) => {
+                crate::logfile::note(&format!("windows tunnel: public IP check failed: {error}"));
                 drop(tunnel);
                 return Err(error);
             }
@@ -526,8 +529,13 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
     if firewall_bypass.iter().any(|entry| !bypass.contains(entry)) {
         return Err("Kill Switch bypass does not match the requested routes.".into());
     }
-    let result = run_helper(&mut control, local, bypass, kill_switch, firewall_bypass, vpn_endpoints);
+    crate::logfile::note(&format!("windows helper: starting for proxy {local} and VPN server {upstream}"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_helper(&mut control, local, bypass, kill_switch, firewall_bypass, vpn_endpoints)
+    }))
+    .unwrap_or_else(|_| Err("Windows tunnel helper stopped unexpectedly while configuring the adapter.".into()));
     if let Err(error) = &result {
+        crate::logfile::note(&format!("windows helper failed: {error}"));
         let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
         let _ = control.flush();
     }
@@ -832,6 +840,302 @@ fn extract_wintun() -> Result<std::path::PathBuf, String> {
         Err(error) => return Err(format!("Could not unpack Wintun: {error}")),
     }
     Ok(path)
+}
+
+/// One-shot, script-free diagnostic for Tunnel mode on Windows.
+///
+/// The GUI build has no console, so this writes a report to
+/// `%SystemDrive%\foxray-diag.txt` and opens it in Notepad. It requests
+/// administrator rights, starts the real tunnel helper, prints the helper's
+/// answer, and inspects routes before and after cleanup.
+pub fn diagnose() -> i32 {
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+    let path = PathBuf::from(format!("{}\\foxray-diag.txt", drive.to_string_lossy()));
+    let elevated_flag = std::env::args().any(|arg| arg == "--elevated");
+    let admin = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0;
+
+    let mut report = String::new();
+    let _ = writeln!(
+        report,
+        "Foxray {} Windows tunnel diagnostic",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(report, "Time: {}", timestamp());
+    let _ = writeln!(report, "Administrator: {admin}");
+
+    if !admin && !elevated_flag {
+        match launch_self_elevated("--tunnel-diagnose --elevated") {
+            Ok(()) => {
+                let _ = writeln!(
+                    report,
+                    "Requesting administrator rights. A new elevated window will write"
+                );
+                let _ = writeln!(report, "the full report to this file: {}", path.display());
+                let _ = std::fs::write(&path, report);
+                return 0;
+            }
+            Err(error) => {
+                let _ = writeln!(report, "Could not request administrator rights: {error}");
+                let _ = writeln!(
+                    report,
+                    "Close Foxray, open Terminal (Admin), and run the same command again."
+                );
+                let _ = std::fs::write(&path, report);
+                let _ = Command::new("notepad.exe").arg(&path).spawn();
+                return 2;
+            }
+        }
+    }
+
+    if !admin {
+        let _ = writeln!(
+            report,
+            "This report was started without administrator rights, so the tunnel helper"
+        );
+        let _ = writeln!(
+            report,
+            "cannot create the Wintun adapter. Results may be incomplete."
+        );
+    }
+
+    let _ = writeln!(report, "Executable: {:?}", std::env::current_exe());
+    for (title, program, args) in [
+        ("ipconfig /all", "ipconfig", vec!["/all"]),
+        ("route print -4", "route", vec!["print", "-4"]),
+        ("route print -6", "route", vec!["print", "-6"]),
+    ] {
+        let _ = writeln!(report, "\n===== {title} =====");
+        match collect(program, &args) {
+            Ok(output) => {
+                let _ = writeln!(report, "{}", output.trim_end());
+            }
+            Err(error) => {
+                let _ = writeln!(report, "(failed: {error})");
+            }
+        }
+    }
+
+    let _ = writeln!(report, "\n===== Tunnel helper =====");
+    match helper_probe(&mut report) {
+        Ok(()) => {}
+        Err(error) => {
+            let _ = writeln!(report, "Probe failed: {error}");
+        }
+    }
+
+    let _ = writeln!(report, "\n===== route print -4 after cleanup =====");
+    match collect("route", &["print", "-4"]) {
+        Ok(output) => {
+            let _ = writeln!(report, "{}", output.trim_end());
+        }
+        Err(error) => {
+            let _ = writeln!(report, "(failed: {error})");
+        }
+    }
+
+    let _ = std::fs::write(&path, report);
+    let _ = Command::new("notepad.exe").arg(&path).spawn();
+    0
+}
+
+fn collect(program: &str, args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new(program);
+    command.creation_flags(0x0800_0000).args(args);
+    let output =
+        run_with_timeout(command, Duration::from_secs(45)).map_err(|error| error.to_string())?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    if !errors.trim().is_empty() {
+        text.push_str(&errors);
+    }
+    Ok(text)
+}
+
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{} seconds since epoch", now.as_secs())
+}
+
+fn launch_self_elevated(params: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params: Vec<u16> = format!("{params}\0").encode_utf16().collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err("administrator permission was declined".into());
+    }
+    Ok(())
+}
+
+fn helper_probe(report: &mut String) -> Result<(), String> {
+    use std::fmt::Write as _;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|error| format!("could not open a control port: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
+    let token = format!("{:032x}", rand::random::<u128>());
+    let _ = writeln!(report, "Control port: {port}");
+
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut child = Command::new(&exe)
+        .creation_flags(0x0800_0000)
+        .args(["--tun-helper-ipc", &port.to_string(), &token])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start the helper: {error}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let control = loop {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = writeln!(
+                report,
+                "The helper did not connect within 90 seconds. It probably exited early."
+            );
+            return Ok(());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let _ = writeln!(
+                        report,
+                        "The helper exited immediately with status {status}."
+                    );
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    listener.set_nonblocking(false).ok();
+
+    let _ = writeln!(
+        report,
+        "The helper connected. Sending the tunnel request..."
+    );
+    let mut writer = control.try_clone().map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(control.try_clone().map_err(|error| error.to_string())?);
+
+    let mut supplied = String::new();
+    read_limited_line(&mut reader, &mut supplied).map_err(|error| error.to_string())?;
+    let _ = writeln!(report, "Token accepted: {}", supplied.trim() == token);
+
+    let started = Instant::now();
+    writeln!(
+        writer,
+        "{{\"local\":\"127.0.0.1:1080\",\"upstream\":\"1.1.1.1:443\",\"bypass\":[\"1.1.1.1/32\"]}}"
+    )
+    .map_err(|error| error.to_string())?;
+    writer.flush().map_err(|error| error.to_string())?;
+
+    control
+        .set_read_timeout(Some(Duration::from_secs(150)))
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    let read = loop {
+        let mut line = String::new();
+        match read_limited_line(&mut reader, &mut line) {
+            Ok(()) => {
+                let text = line.trim().to_owned();
+                if let Some(step) = text.strip_prefix("STATUS ") {
+                    let _ = writeln!(report, "Helper status: {step}");
+                    continue;
+                }
+                response = text;
+                break Ok(());
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let elapsed = started.elapsed();
+    let _ = writeln!(
+        report,
+        "Helper response after {:.1}s: {}",
+        elapsed.as_secs_f64(),
+        response.trim()
+    );
+    if let Err(error) = read {
+        let _ = writeln!(report, "Reading the response failed: {error}");
+    }
+
+    if response.starts_with("READY ") {
+        let name = response.trim().trim_start_matches("READY ").to_owned();
+        match collect("ipconfig", &["/all"]) {
+            Ok(output) => {
+                let _ = writeln!(report, "\n===== ipconfig /all while the tunnel is up =====");
+                let _ = writeln!(report, "{}", output.trim_end());
+            }
+            Err(error) => {
+                let _ = writeln!(report, "ipconfig failed: {error}");
+            }
+        }
+        let script = format!(
+            "Get-DnsClientServerAddress -InterfaceAlias '{name}' | Format-Table InterfaceAlias,AddressFamily,ServerAddresses"
+        );
+        if let Ok(output) = run_powershell(&script) {
+            let _ = writeln!(report, "\n===== DNS on adapter {name} =====");
+            let _ = writeln!(report, "{}", output.trim_end());
+        }
+    }
+
+    let _ = writeln!(
+        report,
+        "\nClosing the control connection so the helper cleans up..."
+    );
+    let _ = writer.shutdown(std::net::Shutdown::Write);
+    let mut stopped = String::new();
+    if read_limited_line(&mut reader, &mut stopped).is_ok() {
+        let _ = writeln!(report, "Cleanup response: {}", stopped.trim());
+    } else {
+        let _ = writeln!(report, "The helper did not confirm cleanup.");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = writeln!(report, "Helper exit status: {status}");
+                break;
+            }
+            _ if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = writeln!(report, "Helper did not exit; it was stopped.");
+                break;
+            }
+            _ => thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    Ok(())
 }
 
 fn read_limited_line(reader: &mut impl BufRead, output: &mut String) -> io::Result<()> {
